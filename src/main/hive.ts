@@ -21,8 +21,14 @@
 import {
   existsSync, mkdirSync, readFileSync, writeFileSync, renameSync,
   readdirSync, statSync, lstatSync, realpathSync, rmSync, appendFileSync,
-  symlinkSync, unlinkSync, copyFileSync, cpSync, chmodSync
+  symlinkSync, unlinkSync, copyFileSync, cpSync, chmodSync, rmdirSync
 } from 'node:fs';
+import type { SandboxFence } from './security/agentProcesses';
+import type { CodexPolicy } from './security/codexLaunch';
+import { ownRepositoryGit } from './security/safeGit';
+import { isWithin, projectSettingsPatterns, protectedPaths, real, temporaryFolders, toolRefusal, type FilePolicy } from './security/filePolicy';
+import { claudeProjectExecutables, claudeProjectRestrictions } from './security/projectConfig';
+import { isSafeId } from '../shared/typedText';
 import { join, dirname, basename, isAbsolute, relative } from 'node:path';
 import { homedir } from 'node:os';
 import { spawnSync, spawn, type ChildProcess } from 'node:child_process';
@@ -354,6 +360,35 @@ export interface SpawnInjection {
 
 const HOP_CAP = 12;
 
+/** The name of the permission profile each Codex agent runs under. */
+const CODEX_HOOK_EVENTS = ['PreToolUse', 'PostToolUse', 'Stop', 'SubagentStop', 'SessionStart', 'UserPromptSubmit', 'PreCompact', 'PostCompact'];
+
+/** The folder holding the repository `dir` is in, if it is in one. */
+function gitRootOf(dir: string): string | null {
+  for (let d = dir; d && d !== dirname(d); d = dirname(d)) if (existsSync(join(d, '.git'))) return d;
+  return null;
+}
+
+/** The person's Codex config without the settings the app decides: sandbox, approvals, profiles and project trust. */
+export function withoutSandboxSettings(config: string): string {
+  const out: string[] = [];
+  let skipping = false;
+  let top = true;
+  for (const line of config.split('\n')) {
+    const table = /^\s*\[+\s*([^\]]+?)\s*\]+\s*(#.*)?$/.exec(line);
+    if (table) {
+      top = false;
+      skipping = /^(projects|permissions|sandbox_workspace_write)(\.|$)/.test(table[1]);
+    }
+    if (skipping) continue;
+    if (top && /^\s*(sandbox_mode|sandbox_permissions|default_permissions|approval_policy)\s*=/.test(line)) continue;
+    // the same tables written as keys: the app writes its own folder trust after these
+    if (top && /^\s*(projects|permissions|sandbox_workspace_write)\s*[.=]/.test(line)) continue;
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
 function sleepSync(ms: number): void {
   const sab = new SharedArrayBuffer(4);
   Atomics.wait(new Int32Array(sab), 0, 0, ms);
@@ -543,10 +578,167 @@ export class HiveManager {
    */
   constructor(
     private getHome: () => string | null,
-    private emit?: (channel: string, payload: unknown) => boolean | void
+    private emit?: (channel: string, payload: unknown) => boolean | void,
+    /** Folders in the app's own data folder, outside every agent's workspace: what agents must not touch
+     *  (runtime) and the sandbox fences. The app always passes them. */
+    private getSecurityDirs?: () => { runtime: string; fences: string; appData?: string }
   ) {}
 
+  /** The app's data folder (denied to every agent), its runtime folder inside it, and the sandbox fences. */
+  private securityDirs(): { appData: string; runtime: string; fences: string } | null {
+    const root = this.root();
+    if (!root) return null;
+    const dirs = this.getSecurityDirs?.() ?? { runtime: join(dirname(root), '.mosbius-app', 'runtime'), fences: join(dirname(root), '.mosbius-app fences') };
+    return { ...dirs, appData: dirs.appData ?? dirname(dirs.runtime) };
+  }
+
+  /** This hive's own folder in the runtime folder: its scripts, connection file, per-agent CLI settings and git data. */
+  runtimeRoot(): string | null {
+    const root = this.root();
+    const dirs = this.securityDirs();
+    return root && dirs ? join(dirs.runtime, createHash('sha1').update(root).digest('hex').slice(0, 8)) : null;
+  }
+  private shimDir(): string | null {
+    const dir = this.runtimeRoot();
+    return dir ? join(dir, 'bin') : null;
+  }
+  /** Where one agent's CLI settings and homes are kept: nothing here may be written by any agent. */
+  agentRuntimeDir(agentId: string): string {
+    return join(this.runtimeRoot()!, 'agents', agentId);
+  }
+  codexHomeOf(agentId: string): string {
+    return join(this.agentRuntimeDir(agentId), '.codex');
+  }
+  mcpConfigPath(agentId: string): string {
+    return join(this.agentRuntimeDir(agentId), 'mcp-config.json');
+  }
+
+  // — the file policy —
+
+  private readonly policies = new Map<string, FilePolicy & { cwd: string }>();
+
+  /** Why the app refuses a tool call under the agent's file policy, or null when it may go ahead. */
+  fileRefusal(agentId: string, tool: string, input: unknown, cwd?: string): string | null {
+    // an agent this run did not set up has no writable folders: its file changes are refused
+    const policy = this.policies.get(agentId) ?? { writable: [], protected: [], unreadable: [], userHome: homedir(), cwd: '/' };
+    return toolRefusal(policy, tool, input, cwd || policy.cwd);
+  }
+
+  /**
+   * What the app watches for programs a Claude Code or Codex agent leaves (security/projectGuard.ts): everything it may
+   * write that the person's own tools might open. Temporary folders are shared by every program, so only links into
+   * them count; the app's own files, which the agent cannot change, and its package caches are left out.
+   */
+  watchedFolders(agentId: string): { roots: string[]; ignore: string[]; writable: string[] } | null {
+    const policy = this.policies.get(agentId);
+    if (!policy) return null;
+    const temporary = temporaryFolders();
+    const isTemporary = (folder: string): boolean => { try { return temporary.includes(real(folder)); } catch { return false; } };
+    const fence = this.fenceOf(agentId);
+    return {
+      roots: policy.writable.filter((folder) => !isTemporary(folder)),
+      ignore: [...policy.protected, join(this.agentDir(agentId), '.cache'), join(this.agentDir(agentId), 'codex-exec')],
+      writable: [...policy.writable, ...temporary, ...(fence ? [fence.allow] : [])]
+    };
+  }
+
+  /** The folders whose own Codex settings must not load. */
+  codexOverrides(agentId: string): { untrusted: string[] } {
+    const cwd = this.policies.get(agentId)?.cwd;
+    return { untrusted: cwd ? [...new Set([cwd, gitRootOf(cwd) ?? cwd])] : [] };
+  }
+
+  /** Earlier versions kept the app's scripts, connection file and CLI homes inside the hive, where agents could write
+   *  them. The scripts are removed (they are rewritten in the runtime folder); homes move, keeping their sessions. */
+  private removeLegacyShims(root: string): void {
+    for (const name of ['cth-hook.cjs', 'hive-proxy.cjs', 'hive-node', 'hive-node.cmd', 'runtime/node', 'runtime/node.cmd', 'agy-hook.cjs', 'grok-hook.cjs']) {
+      try { rmSync(join(root, 'bin', ...name.split('/')), { force: true }); } catch { /* best-effort */ }
+    }
+    for (const dir of [join(root, 'bin', 'runtime'), join(root, 'bin')]) {
+      try { rmdirSync(dir); } catch { /* absent, or holds something the app did not write */ }
+    }
+    try { rmSync(join(root, 'hooks.sock'), { force: true }); } catch { /* best-effort */ }
+  }
+
+  private moveAgentHomes(root: string, agentId: string): void {
+    const from = join(root, 'agents', agentId);
+    const to = this.agentRuntimeDir(agentId);
+    for (const name of ['.codex', '.gemini-hive', '.pi-agent', '.opencode', '.crush-data']) {
+      const old = join(from, name);
+      let stat;
+      try { stat = lstatSync(old); } catch { continue; }
+      const next = join(to, name);
+      try {
+        if (!stat.isDirectory()) { rmSync(old, { force: true }); continue; } // a link left behind
+        mkdirSync(to, { recursive: true });
+        // beside a newer home (an older version of the app ran again), the older one is kept, never deleted
+        const target = existsSync(next) ? `${next}.older-${Date.now()}` : next;
+        try { renameSync(old, target); }
+        catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== 'EXDEV') throw e;
+          cpSync(old, target, { recursive: true, verbatimSymlinks: true });
+          rmSync(old, { recursive: true, force: true });
+        }
+      } catch (e) { console.error(`[hive] could not move ${name} of ${agentId} out of the hive:`, e); }
+    }
+    for (const name of ['settings.json', 'mcp-config.json', 'crush.json']) {
+      try { rmSync(join(from, name), { force: true }); } catch { /* regenerated at spawn */ }
+    }
+  }
+
+  // — sandbox fences: how Halt and Pause find what an agent's sandbox started —
+
+  /** The index lives in the app's data folder, which no agent can write: it decides which processes Halt ends. The
+   *  marker folders themselves are outside it, because a Codex agent must be able to write its own. */
+  private fenceIndexFile(): string | null {
+    const dirs = this.securityDirs();
+    return dirs ? join(dirs.runtime, 'fences.json') : null;
+  }
+  private fenceIndex(): Record<string, SandboxFence> {
+    const file = this.fenceIndexFile();
+    if (!file) return {};
+    try { return JSON.parse(readFileSync(file, 'utf8')) as Record<string, SandboxFence>; } catch { return {}; }
+  }
+
+  /** The agent's fence, also for an agent set up by an earlier run of the app. */
+  fenceOf(agentId: string): SandboxFence | undefined {
+    return this.fenceIndex()[agentId];
+  }
+
+  /**
+   * A fence is a folder only this agent's sandbox may write, beside one it is refused. Claude: its own agent folder
+   * may be written, and a folder in the hive is denied to it alone. Codex: a folder of its own is added to its
+   * writable folders, and the one beside it is not writable. `since` is when the fence was first made.
+   */
+  private ensureFence(agentId: string, provider: AgentProvider, agentDir: string, root: string): SandboxFence | null {
+    const dirs = this.securityDirs();
+    if (!dirs) return null;
+    const known = this.fenceIndex();
+    const place = provider === 'codex'
+      ? { allow: join(dirs.fences, agentId), deny: join(dirs.fences, `${agentId}.deny`) }
+      : { allow: agentDir, deny: join(root, '.fences', agentId) };
+    const since = known[agentId]?.since ?? Math.floor(Date.now() / 1000) - 2;
+    const fence = { ...place, since };
+    mkdirSync(fence.allow, { recursive: true });
+    mkdirSync(fence.deny, { recursive: true });
+    mkdirSync(dirs.runtime, { recursive: true });
+    this.atomicWriteJson(this.fenceIndexFile()!, { ...known, [agentId]: fence });
+    return fence;
+  }
+
   private routerTimer: NodeJS.Timeout | null = null;
+
+  /** The CLI of each agent set up in this run of the app. Not read from the registry, which agents can write. */
+  private readonly providers = new Map<string, AgentProvider>();
+  providerOf(agentId: string): AgentProvider | undefined {
+    return this.providers.get(agentId);
+  }
+
+  /** Whether an agent is held (paused or halted): its messages wait until it is not. */
+  private isHeld: (agentId: string) => boolean = () => false;
+  setHeldCheck(check: (agentId: string) => boolean): void {
+    this.isHeld = check;
+  }
 
   /** The embedded OTLP collector's loopback URL, set by the main process once the
    *  collector is bound (telemetry.ts). null = telemetry off → no OTel env is
@@ -616,18 +808,20 @@ export class HiveManager {
       const id = createHash('sha1').update(root).digest('hex').slice(0, 12);
       return `\\\\.\\pipe\\munder-difflin-${id}`;
     }
-    return join(root, 'hooks.sock');
+    // in the runtime folder, where no agent can remove or replace it; a path too long for a socket goes to /tmp
+    const own = join(this.runtimeRoot()!, 's');
+    return Buffer.byteLength(own) <= 103 ? own : join('/tmp', `mosbius-${createHash('sha1').update(own).digest('hex').slice(0, 16)}.sock`);
   }
   private shimPath(): string | null {
-    const root = this.root();
-    return root ? join(root, 'bin', 'cth-hook.cjs') : null;
+    const dir = this.shimDir();
+    return dir ? join(dir, 'cth-hook.cjs') : null;
   }
   /** The proxy-bridge sidecar (qwen). Pure-Node loopback reverse-proxy that
    *  observes a hookless CLI's LLM traffic and synthesizes the same HIVE_SOCK
    *  payloads the hook shims emit. Written in ensureHive alongside cth-hook.cjs. */
   private proxyShimPath(): string | null {
-    const root = this.root();
-    return root ? join(root, 'bin', 'hive-proxy.cjs') : null;
+    const dir = this.shimDir();
+    return dir ? join(dir, 'hive-proxy.cjs') : null;
   }
 
   /**
@@ -651,9 +845,8 @@ export class HiveManager {
    * Rewritten on every bootstrap, so an app update/move re-bakes execPath.
    */
   private nodeLauncherPath(): string | null {
-    const root = this.root();
-    if (!root) return null;
-    return join(root, 'bin', process.platform === 'win32' ? 'hive-node.cmd' : 'hive-node');
+    const dir = this.shimDir();
+    return dir ? join(dir, process.platform === 'win32' ? 'hive-node.cmd' : 'hive-node') : null;
   }
 
   /** Write the launcher described above. Best-effort: on failure callers fall
@@ -717,8 +910,8 @@ export class HiveManager {
    * no official installer).
    */
   runtimeBinDir(): string | null {
-    const root = this.root();
-    return root ? join(root, 'bin', 'runtime') : null;
+    const dir = this.shimDir();
+    return dir ? join(dir, 'runtime') : null;
   }
 
   /** Write the `node` shim described above. Best-effort: on failure the dir is
@@ -742,6 +935,15 @@ export class HiveManager {
     } catch (e) {
       console.error('[hive] writeRuntimeShims failed:', e);
     }
+  }
+
+  /**
+   * The command a CLI runs to check a tool call. Exit code 2 is how Claude Code and Codex are told to block it, so a
+   * script that cannot even start (missing, broken, no runtime) blocks the call rather than letting it through.
+   * Windows keeps the plain command (automatic modes are off there).
+   */
+  private toolCheckCommand(command: string): string {
+    return process.platform === 'win32' ? command : `${command} --tool-check || exit 2`;
   }
 
   /** Build a hook command string that runs `script` under the guaranteed node,
@@ -780,9 +982,12 @@ export class HiveManager {
     if (!existsSync(registry)) {
       this.writeJson(registry, { godId: null, agents: {} } as Registry);
     }
+    this.removeLegacyShims(root);
     const userCodexHome = join(homedir(), '.codex');
     for (const [id, agent] of Object.entries(this.registry().agents)) {
-      const codexHome = join(root, 'agents', id, '.codex');
+      if (!isSafeId(id)) continue;
+      this.moveAgentHomes(root, id);
+      const codexHome = this.codexHomeOf(id);
       if (agent.provider === 'codex' && existsSync(codexHome)) {
         this.exposeCodexDataDirs(codexHome, userCodexHome, id);
       }
@@ -795,6 +1000,9 @@ export class HiveManager {
     if (!existsSync(tasks)) this.writeJson(tasks, { tasks: [] });
     const log = join(root, 'log.jsonl');
     if (!existsSync(log)) writeFileSync(log, '', 'utf8');
+    // `.fences` too: a sandbox that can write an agent's folder must be able to write its fence marker, or Halt and
+    // Pause of that agent would also find the other sandbox's processes
+    for (const dir of ['spawn-requests', 'research', '.fences']) mkdirSync(join(root, dir), { recursive: true });
 
     // Keep the churny/ephemeral live files out of the hive git repo.
     const gitignore = join(root, '.gitignore');
@@ -803,7 +1011,7 @@ export class HiveManager {
     // can include tokens, paths and prompt fragments, and the hive repo is
     // committed on every change — a secret written there would be permanent.
     // log.jsonl gets the structured, non-sensitive fields; the dump stays local.
-    const want = ['fleet.json', 'hooks.sock', 'cost-ledger.jsonl', 'crashes/', '.DS_Store'];
+    const want = ['fleet.json', 'hooks.sock', 'cost-ledger.jsonl', 'crashes/', '.fences/', 'agents/*/.cache/', '.DS_Store'];
     let lines: string[] = [];
     if (existsSync(gitignore)) { try { lines = readFileSync(gitignore, 'utf8').split('\n'); } catch { lines = []; } }
     const missing = want.filter((w) => !lines.includes(w));
@@ -811,7 +1019,7 @@ export class HiveManager {
 
     // The hook shim: a dumb pipe between a `claude` hook and our UDS. Refreshed
     // on every bootstrap so it tracks code changes.
-    mkdirSync(join(root, 'bin'), { recursive: true });
+    mkdirSync(this.shimDir()!, { recursive: true, mode: 0o700 });
     writeFileSync(this.shimPath()!, HOOK_SHIM, 'utf8');
     // The proxy-bridge sidecar for hookless CLIs (qwen). Same refresh policy.
     writeFileSync(this.proxyShimPath()!, PROXY_BRIDGE_SHIM, 'utf8');
@@ -906,6 +1114,10 @@ export class HiveManager {
     const dir = this.agentDir(meta.id);
     mkdirSync(join(dir, 'inbox', '.done'), { recursive: true });
     mkdirSync(join(dir, 'outbox', '.sent'), { recursive: true });
+    // the CLI's own settings and homes live in the runtime folder
+    this.moveAgentHomes(root, meta.id);
+    const own = this.agentRuntimeDir(meta.id);
+    mkdirSync(own, { recursive: true, mode: 0o700 });
 
     // Resolve role BEFORE writing identity.md. A restart passes the floor
     // roster's `description`, which can be a status caption ("on standby").
@@ -981,6 +1193,7 @@ export class HiveManager {
     // PowerShell, so every such instruction was dead on a Windows floor. Commands
     // we write for an agent to run bake `nodeCommand()`'s absolute path instead.
     env.HIVE_NODE = this.nodeCommand();
+    env.MOSBIUS_RUNTIME = this.runtimeRoot()!; // where the bundled `node` fallback for PATH is
     // Generic light/dark hint for TUIs that paint their own background. The app
     // defaults to light but every agent CLI assumed a dark terminal, so Crush and
     // OpenCode looked pasted into a light window. COLORFGBG is the classic
@@ -992,6 +1205,32 @@ export class HiveManager {
     if (opts.theme) env.COLORFGBG = opts.theme === 'dark' ? '15;0' : '0;15';
 
     const claudeProvider = isClaudeProvider(meta.provider ?? 'claude');
+    this.providers.set(meta.id, meta.provider ?? 'claude');
+    // The agent's file policy: the same folders for its shell and its file tools. Credential files are never readable.
+    const denyRead = [...(opts.denyReadPaths ?? []), this.mcpConfigPath(meta.id), ...this.otherAgentMcpConfigs(meta.id), ...this.codexPrivate()];
+    const writable = this.sandboxWritableDirs(meta, dir, root, opts.extraWritableDirs);
+    const security = this.securityDirs()!;
+    const guarded = protectedPaths({ appData: security.appData, hiveRoot: root, harness: dirname(root) });
+    // only the orchestrator may ask the app to start workers
+    if (!meta.isGod) guarded.push(join(root, 'spawn-requests'));
+    // the app's places outside its data folder: the sandbox markers (a Codex agent still writes its own), and the
+    // connection file when its path had to go to a temporary folder
+    guarded.push(security.fences);
+    guarded.push(...this.codexPrivate());
+    const connection = this.sockPath();
+    if (connection && process.platform !== 'win32' && !isWithin(real(connection), real(security.appData))) guarded.push(real(connection));
+    this.policies.set(meta.id, {
+      cwd: meta.cwd, userHome: homedir(), protected: guarded, unreadable: denyRead,
+      writable: [...new Set([meta.cwd, ...writable].filter(Boolean))]
+    });
+    // package caches inside the agent's own folder, so installs work without writing shared caches in the home folder
+    if (claudeProvider || meta.provider === 'codex') {
+      const cache = join(dir, '.cache');
+      Object.assign(env, {
+        npm_config_cache: join(cache, 'npm'), npm_config_store_dir: join(cache, 'pnpm'), YARN_CACHE_FOLDER: join(cache, 'yarn'),
+        PIP_CACHE_DIR: join(cache, 'pip'), XDG_CACHE_HOME: cache, GOCACHE: join(cache, 'go-build'), GOMODCACHE: join(cache, 'go-mod')
+      });
+    }
 
     // Non-hive-aware providers (for example Antigravity, Codex, Grok and Pi) don't
     // understand Claude Code's flags (no `--append-system-prompt`, no telemetry,
@@ -1035,7 +1274,7 @@ export class HiveManager {
           if (desc.kind === 'hooks') {
             if (desc.shim === 'agy') this.installAgyHooks();
             else if (desc.shim === 'codex') {
-              env.CODEX_HOME = this.installCodexHooks(dir, meta.id);
+              env.CODEX_HOME = this.installCodexHooks(own, meta.id);
               // Codex refuses to run hooks from a config dir without persisted
               // "hook trust" (normally an interactive gate). Our hooks.json is
               // hive-authored inside an isolated CODEX_HOME, so we bypass that gate
@@ -1052,7 +1291,7 @@ export class HiveManager {
               // folder (inbox/.done, memory.md, outbox) and the shared hive root
               // (research deliverables, the board for god) are added as extra
               // writable roots. Harmless outside auto mode.
-              for (const d of this.sandboxWritableDirs(meta, dir, root, opts.extraWritableDirs)) preArgs.push('--add-dir', d);
+              // On macOS the sandbox is put around Codex when it is started (security/codexLaunch.ts).
             }
             else if (desc.shim === 'pi') {
               // Pi (earendil-works) has a rich pi.on(event) lifecycle. We drop a
@@ -1063,7 +1302,7 @@ export class HiveManager {
               // config.autoMode) gates the auto-allow — Lily guardrail #5.
               // LIVE-UNVERIFIED: the exact extension API surface needs BYOK keys to
               // prove; the renderer idle inbox-wake nudge is the guaranteed drain.
-              env.PI_CODING_AGENT_DIR = this.installPiHooks(dir);
+              env.PI_CODING_AGENT_DIR = this.installPiHooks(own);
             }
             else if (desc.shim === 'opencode') {
               // OpenCode (anomalyco/opencode) has no Claude-shaped Stop hook, but its
@@ -1073,7 +1312,7 @@ export class HiveManager {
               // same Stop→drain semantics, provider-agnostic, no traffic interception.
               // LIVE-UNVERIFIED (plugin auto-load + session.idle firing); the renderer
               // idle inbox-wake nudge is the guaranteed drain fallback.
-              env.OPENCODE_CONFIG_DIR = this.installOpenCodePlugin(dir, opts.theme);
+              env.OPENCODE_CONFIG_DIR = this.installOpenCodePlugin(own, opts.theme);
             }
             else if (desc.shim === 'gemini') {
               // This worker gets a Gemini home of its own (see installGeminiHooks for why a system settings file
@@ -1081,7 +1320,7 @@ export class HiveManager {
               // ~/.gemini/settings.json stays untouched. The broker's routes, for the integrations this agent holds a
               // grant for, go into the same file.
               const geminiMcp = this.buildGeminiBrokerWiring(opts.mcpDefaults, opts.mcpBroker);
-              env.GEMINI_CLI_HOME = this.installGeminiHooks(dir, geminiMcp.servers);
+              env.GEMINI_CLI_HOME = this.installGeminiHooks(own, geminiMcp.servers);
               // Which folders Gemini trusts is the person's decision, made in Gemini and shared by every agent.
               env.GEMINI_CLI_TRUSTED_FOLDERS_PATH = join(homedir(), '.gemini', 'trustedFolders.json');
               Object.assign(env, geminiMcp.env);
@@ -1119,8 +1358,8 @@ export class HiveManager {
                 // (captured above from the inert sentinel env or cloud default) is the
                 // proxy's real target. Per-agent CRUSH_GLOBAL_DATA isolates session
                 // state from the user's global ~/.config/crush.
-                const crush = this.installCrushConfig(dir, loopback, desc.api, opts.theme);
-                env.CRUSH_GLOBAL_CONFIG = dir;
+                const crush = this.installCrushConfig(own, loopback, desc.api, opts.theme);
+                env.CRUSH_GLOBAL_CONFIG = own;
                 env.CRUSH_GLOBAL_DATA = crush.data;
               } else {
                 env[desc.baseUrlEnv] = loopback;
@@ -1173,17 +1412,23 @@ export class HiveManager {
     const shim = this.shimPath();
     if (sock && shim) {
       env.HIVE_SOCK = sock;
-      const settingsPath = join(dir, 'settings.json');
-      // The agent's own MCP config can carry a secret-tier token, so it joins
-      // the paths the agent may not read back.
-      const denyRead = [...(opts.denyReadPaths ?? []), join(dir, 'mcp-config.json'), ...this.otherAgentMcpConfigs(root, meta.id)];
-      this.writeJson(settingsPath, this.hookSettings(shim, opts.theme, this.sandboxWritableDirs(meta, dir, root, opts.extraWritableDirs), denyRead));
+      const settingsPath = join(own, 'settings.json');
+      const fence = this.ensureFence(meta.id, 'claude', dir, root);
+      const neverWritable = [...(fence ? [fence.deny] : []), ...projectSettingsPatterns([meta.cwd, ...writable])];
+      const settings = this.hookSettings(shim, opts.theme, writable, denyRead, guarded, neverWritable) as { permissions?: { deny?: string[]; ask?: string[] } };
+      // a project whose settings run programs is started without them (agentPosture.ts): what they restrict still holds
+      if (settings.permissions && claudeProjectExecutables(meta.cwd).length) {
+        const own = claudeProjectRestrictions(meta.cwd);
+        settings.permissions.deny = [...(settings.permissions.deny ?? []), ...own.deny];
+        if (own.ask.length) settings.permissions.ask = own.ask;
+      }
+      this.writeJson(settingsPath, settings);
       args.push('--settings', settingsPath);
     }
     // The default MCP bundle goes in its OWN file: `--settings` does not configure
     // MCP servers (see hookSettings). Additive — without --strict-mcp-config the
     // user's own servers still load alongside these.
-    const mcpPath = this.writeMcpConfig(dir, opts.mcpDefaults, opts.mcpBridge, opts.mcpBroker);
+    const mcpPath = this.writeMcpConfig(own, opts.mcpDefaults, opts.mcpBridge, opts.mcpBroker);
     if (mcpPath) args.push('--mcp-config', mcpPath);
     return { args, env };
   }
@@ -1420,17 +1665,18 @@ export class HiveManager {
    * posture existed only because these paths sit outside the project cwd.
    */
   private sandboxWritableDirs(meta: AgentMeta, dir: string, root: string, extra?: string[]): string[] {
-    const out = [dir, root, ...(extra ?? [])].filter((d) => typeof d === 'string' && d.length > 0);
+    // temporary folders too: the sandbox cannot be skipped, so the tools that need them must work inside it
+    const out = [dir, root, ...(extra ?? []), ...temporaryFolders()].filter((d) => typeof d === 'string' && d.length > 0);
     return Array.from(new Set(out));
   }
 
-  private hookSettings(shim: string, theme?: 'light' | 'dark', writableDirs: string[] = [], denyRead: string[] = []): unknown {
+  private hookSettings(shim: string, theme?: 'light' | 'dark', writableDirs: string[] = [], denyRead: string[] = [], guarded: string[] = [], denyWrite: string[] = []): unknown {
     // Bundled node, NOT bare `node` — see nodeLauncherPath(). Claude runs each of
     // these through `sh -c` with a stripped PATH, where `node` is often absent.
     const cmd = this.nodeRun(shim);
-    const entry = (matcher?: string) => ({
+    const entry = (matcher?: string, command: string = cmd) => ({
       ...(matcher ? { matcher } : {}),
-      hooks: [{ type: 'command', command: cmd }]
+      hooks: [{ type: 'command', command }]
     });
     return {
       // Match the TUI's truecolor palette to the harness terminal theme —
@@ -1470,28 +1716,35 @@ export class HiveManager {
       // failIfUnavailable stays false: a platform without a sandbox (Windows)
       // runs as before rather than refusing to spawn.
       //
-      // denyRead / permissions.deny keep the agent away from the files that hold
-      // credentials. Two layers because each covers what the other cannot: the
-      // sandbox is OS-enforced but only wraps shell commands; the Read rule
-      // covers the file tools, which run outside the sandbox. Neither is a hard
-      // boundary — the sandbox's unsandboxed-command escape hatch is still on —
-      // so this is defence in depth, not isolation.
+      // The boundaries:
+      //  - no command may leave the sandbox (allowUnsandboxedCommands: false);
+      //  - the sandbox refuses writes to everything that enforces the rules, even inside a writable folder;
+      //  - local servers still work inside it (package caches are redirected, see ensureAgent);
+      //  - denyRead / Read rules keep credential files away from the shell and the file tools;
+      //  - Edit rules refuse the same protected paths to the file tools. The app also checks every file tool call
+      //    itself (security/filePolicy.ts), since the CLI runs those outside the sandbox.
       ...(writableDirs.length
         ? {
             sandbox: {
               enabled: true,
-              filesystem: { allowWrite: writableDirs, ...(denyRead.length ? { denyRead } : {}) }
+              allowUnsandboxedCommands: false,
+              network: { allowLocalBinding: true },
+              filesystem: { allowWrite: writableDirs, ...(denyRead.length ? { denyRead } : {}), ...(guarded.length + denyWrite.length ? { denyWrite: [...guarded, ...denyWrite] } : {}) }
             },
             permissions: {
               additionalDirectories: writableDirs,
-              ...(denyRead.length ? { deny: denyRead.flatMap((p) => [`Read(/${p})`, `Read(/${p}/**)`]) } : {})
+              deny: [
+                ...denyRead.flatMap((p) => [`Read(/${p})`, `Read(/${p}/**)`]),
+                ...guarded.flatMap((p) => [`Edit(/${p})`, `Edit(/${p}/**)`]),
+                ...['.git/hooks/**', '.git/config', '.git/config.worktree', '.git/modules/**/config', '.git/modules/**/hooks/**', '.mcp.json', '.codex/**'].map((p) => `Edit(**/${p})`)
+              ]
             }
           }
         : {}),
       hooks: {
         Stop: [entry()],
         SubagentStop: [entry()],
-        PreToolUse: [entry('*')],
+        PreToolUse: [entry('*', this.toolCheckCommand(cmd))],
         PostToolUse: [entry('*')],
         UserPromptSubmit: [entry()],
         Notification: [entry()],
@@ -1661,8 +1914,8 @@ export class HiveManager {
    *  not exist yet (permission rules match patterns) and each one that does (the sandbox
    *  takes paths). Each can hold that agent's capability for the in-app MCP broker, which
    *  works within THAT agent's grants, so no agent may read another's. */
-  private otherAgentMcpConfigs(root: string, selfId: string): string[] {
-    const agents = join(root, 'agents');
+  private otherAgentMcpConfigs(selfId: string): string[] {
+    const agents = join(this.runtimeRoot()!, 'agents');
     const out = [join(agents, '*', 'mcp-config.json')];
     try {
       for (const name of readdirSync(agents)) {
@@ -1677,7 +1930,7 @@ export class HiveManager {
   removeMcpConfig(agentId: string): boolean {
     const root = this.root();
     if (!root || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(agentId)) return false;
-    const path = join(this.agentDir(agentId), 'mcp-config.json');
+    const path = this.mcpConfigPath(agentId);
     try {
       if (!existsSync(path)) return false;
       rmSync(path, { force: true });
@@ -1693,8 +1946,8 @@ export class HiveManager {
     if (!root) return 0;
     let n = 0;
     try {
-      for (const name of readdirSync(join(root, 'agents'))) {
-        const path = join(root, 'agents', name, 'mcp-config.json');
+      for (const name of readdirSync(join(this.runtimeRoot()!, 'agents'))) {
+        const path = this.mcpConfigPath(name);
         try { if (existsSync(path)) { rmSync(path, { force: true }); n++; } } catch { /* best-effort */ }
       }
     } catch { /* no agents yet */ }
@@ -1941,7 +2194,7 @@ export class HiveManager {
     // saying nothing, and COMMANDS.md documents it either way for the case where
     // the operator turns it on after god was already running.
     const spawnQueueLine = meta.isGod && this.orchestratorMaySpawn()
-      ? `SPAWNING A WORKER: you can start an ephemeral worker yourself by writing ONE JSON file into ${inRoot('spawn-requests')}/<id>.json. Required: \`objective\` (what the worker must do) and \`cwd\` (the repo it runs in). Optional: \`name\`, \`command\` (overrides the provider default), \`provider\` (selects its default CLI when command is omitted), \`model\`, \`isolate\` (default true = its own git worktree), \`tokenCap\`, and \`slack\` ({channel, thread_ts}) to route its failures back to a thread. The harness polls that directory, spawns \`worker-<id>\`, and moves the request to \`spawn-requests/.done/\` on success or \`.failed/\` with a reason. This is the ONLY way you can spawn; a hire manifest under research/hires/ needs the human to confirm it in the UI, so it is not a route you can complete on your own. Reuse an existing agent first, as above — a worker is a fresh spend every time.`
+      ? `SPAWNING A WORKER: you can start an ephemeral worker yourself by writing ONE JSON file into ${inRoot('spawn-requests')}/<id>.json. Required: \`objective\` (what the worker must do) and \`cwd\` (the repo it runs in: a folder the human has started an agent in, or one inside it). Optional: \`name\`, \`command\` (claude, codex or the configured default command; only --model, and --effort or -c model_reasoning_effort=…), \`provider\` (claude or codex; selects its default CLI when command is omitted), \`model\`, \`isolate\` (default true = its own git worktree), \`tokenCap\`, and \`slack\` ({channel, thread_ts}) to route its failures back to a thread. The harness polls that directory, spawns \`worker-<id>\`, and moves the request to \`spawn-requests/.done/\` on success or \`.failed/\` with a reason. This is the ONLY way you can spawn; a hire manifest under research/hires/ needs the human to confirm it in the UI, so it is not a route you can complete on your own. Reuse an existing agent first, as above — a worker is a fresh spend every time.`
       : '';
     const godLine = meta.isGod
       ? 'You are the GOD / ORCHESTRATOR of this hive — your job is to ORCHESTRATE, not to implement: maintain live situational awareness and delegate the work. (1) AWARENESS — always know what is going on: keep an accurate picture of every agent (active vs archived/idle), the task board, and all in-flight work; drain your inbox continually and triage every other agent\'s requests, answering clarifications so the team runs autonomously. (2) DELEGATE — decompose work and fan it out to the hive agents via their inboxes (route messages and assign owners; do not do their jobs); do NOT take on grunt implementation yourself. Stay aware of who is already on the floor and delegate OPPORTUNISTICALLY: BEFORE you spawn anything, CHECK THE LIVE ROSTER (active agents in registry.json + their state in fleet.json) and prefer routing to an EXISTING agent that fits — above all when the request names one ("ask Lily to…", "have Marshall…"), route to that agent instead of reflexively creating a new one. Reuse an idle or already-running agent whose role matches; only spawn a fresh agent when no existing one is a sensible fit, and say that you checked. One capable owner beats a duplicate. (3) OWN ONLY THE IMPORTANT, high-leverage things — task decomposition, dispatch decisions, sign-offs, conflict resolution, branch integration, and final QA — and remain the sole scribe of board.md. You are otherwise fully autonomous — there is NO separate approval queue. For the genuinely critical (destructive actions, spending real money, scope changes, unresolvable conflicts), ask the human directly in your own session and let the tool-permission prompt gate the action; the human approves natively, including remotely from their phone via /remote-control. Keep the team unblocked. When you DISPATCH a task, write it as a 4-part contract so the agent can run autonomously: (1) OBJECTIVE — the concrete goal; (2) OUTPUT — the expected deliverable/format; (3) TOOLS — what to use or avoid, and any references to read instead of re-deriving; (4) BOUNDARIES — scope limits + the definition of done. Pass references (file paths, message ids, board sections), not pasted content — keep dispatches short.'
@@ -1980,9 +2233,10 @@ export class HiveManager {
   private normalize(partial: Partial<HiveMessage>, from: string): HiveMessage {
     const act = (partial.act ?? 'inform') as MessageAct;
     return {
-      id: partial.id ?? `${stamp()}-${shortRand()}`,
-      conversation: partial.conversation ?? `conv-${shortRand()}`,
-      in_reply_to: partial.in_reply_to ?? null,
+      // ids name inbox files and are typed into terminals: an agent's own is kept only when it is safe to
+      id: isSafeId(partial.id) ? partial.id : `${stamp()}-${shortRand()}`,
+      conversation: isSafeId(partial.conversation) ? partial.conversation : `conv-${shortRand()}`,
+      in_reply_to: isSafeId(partial.in_reply_to) ? partial.in_reply_to : null,
       from: partial.from ?? from,
       to: partial.to ?? 'god',
       act,
@@ -2008,6 +2262,7 @@ export class HiveManager {
   private deliver(msg: HiveMessage, toId: string): boolean {
     const inbox = join(this.agentDir(toId), 'inbox');
     if (!existsSync(inbox)) return false; // unknown recipient — the caller reports it
+    if (!isSafeId(msg.id)) return false;
     this.atomicWriteJson(join(inbox, `${msg.id}.json`), msg);
     return true;
   }
@@ -2208,7 +2463,7 @@ export class HiveManager {
     let routed = 0;
     for (const id of readdirSync(agentsDir)) {
       const outbox = join(agentsDir, id, 'outbox');
-      if (!existsSync(outbox)) continue;
+      if (!existsSync(outbox) || this.isHeld(id)) continue; // a held agent's messages wait for Resume
       for (const f of readdirSync(outbox)) {
         if (!f.endsWith('.json')) continue;
         const full = join(outbox, f);
@@ -2456,8 +2711,8 @@ export class HiveManager {
   private installAgyHooks(): void {
     const root = this.root();
     if (!root) return;
-    const shim = join(root, 'bin', 'agy-hook.cjs');
-    mkdirSync(join(root, 'bin'), { recursive: true });
+    const shim = join(this.shimDir()!, 'agy-hook.cjs');
+    mkdirSync(this.shimDir()!, { recursive: true });
     writeFileSync(shim, AGY_HOOK_SHIM, 'utf8');
     // Bundled node, not bare `node` — agy's hooks run with a stripped PATH too.
     const command = (event: string) => process.platform === 'win32'
@@ -2629,23 +2884,11 @@ export class HiveManager {
       // `codex app-server` → initialize → `hooks/list` reports the normalized
       // timeoutSec per event.
       const shim = this.shimPath();
-      let config = existsSync(join(userHome, 'config.toml'))
-        ? readFileSync(join(userHome, 'config.toml'), 'utf8') : '';
-      if (shim) {
-        const events = ['PreToolUse', 'PostToolUse', 'Stop', 'SubagentStop',
-          'SessionStart', 'UserPromptSubmit', 'PreCompact', 'PostCompact'];
-        // Preserve the existing Windows .cmd shape: nested command quotes pass
-        // through a different shell stack there (#350). The reported Codex bug
-        // is POSIX, where ordinary shell quoting is both necessary and verified.
-        const command = process.platform === 'win32'
-          ? this.nodeRunUnquoted(shim)
-          : this.nodeRun(shim);
-        config += '\n# --- munder-hive lifecycle hooks (auto-generated; do not edit) ---\n';
-        for (const ev of events) {
-          config += `\n[[hooks.${ev}]]\n[[hooks.${ev}.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\ntimeout = 30\n`;
-        }
-      }
-      writeFileSync(join(home, 'config.toml'), config, 'utf8');
+      // Preserve the existing Windows .cmd shape: nested command quotes pass
+      // through a different shell stack there (#350). The reported Codex bug
+      // is POSIX, where ordinary shell quoting is both necessary and verified.
+      const command = shim ? (process.platform === 'win32' ? this.nodeRunUnquoted(shim) : this.nodeRun(shim)) : null;
+      writeFileSync(join(home, 'config.toml'), this.codexConfig(command === null ? null : (ev) => (ev === 'PreToolUse' ? this.toolCheckCommand(command) : command)), 'utf8');
 
       // Keep each worker's CODEX_HOME isolated while putting its rollout data
       // below Codex's standard scan roots. External usage tools can then discover
@@ -2653,6 +2896,45 @@ export class HiveManager {
       this.exposeCodexDataDirs(home, userHome, agentId);
     } catch (e) { console.error('[hive] installCodexHooks failed:', e); }
     return home;
+  }
+
+  /** An agent's Codex settings: the person's own (without anything that touches the sandbox) and the app's hooks. */
+  private codexConfig(commandFor: ((event: string) => string) | null): string {
+    const user = join(homedir(), '.codex', 'config.toml');
+    let config = existsSync(user) ? withoutSandboxSettings(readFileSync(user, 'utf8')) : '';
+    if (commandFor) {
+      config += '\n# --- munder-hive lifecycle hooks (auto-generated; do not edit) ---\n';
+      for (const ev of CODEX_HOOK_EVENTS) config += `\n[[hooks.${ev}]]\n[[hooks.${ev}.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(commandFor(ev))}\ntimeout = 30\n`;
+    }
+    return config;
+  }
+
+  /** The agent's file policy for its sandboxed Codex on macOS (security/codexLaunch.ts). */
+  codexSandboxInput(agentId: string): CodexPolicy | null {
+    const policy = this.policies.get(agentId), root = this.root();
+    if (!policy || !root || process.platform !== 'darwin') return null;
+    const dir = this.agentDir(agentId);
+    const fence = this.ensureFence(agentId, 'codex', dir, root);
+    if (!fence) return null;
+    return { cwd: policy.cwd, agentDir: dir, writable: policy.writable, protected: policy.protected, unreadable: policy.unreadable, fence };
+  }
+
+  /**
+   * Point a sandboxed Codex at the app's command server and nowhere else: its settings with the app's hooks through
+   * the helper, projects never trusted, and the one environment with running commands itself switched off.
+   */
+  writeCodexSandboxHome(home: string, prepared: { environmentsToml: string; hookCommand: (event: string) => string }, cwd: string): void {
+    const untrusted = [...new Set([cwd, gitRootOf(cwd) ?? cwd])].flatMap((p) => [`[projects.${JSON.stringify(p)}]`, 'trust_level = "untrusted"', '']);
+    writeFileSync(join(home, 'config.toml'), [this.codexConfig(prepared.hookCommand), ...untrusted].join('\n'), { encoding: 'utf8', mode: 0o600 });
+    writeFileSync(join(home, 'environments.toml'), prepared.environmentsToml, { encoding: 'utf8', mode: 0o600 });
+  }
+
+  /** Codex settings and sockets of every agent: they hold the key to a Codex agent's command server. */
+  private codexPrivate(): string[] {
+    const root = this.runtimeRoot();
+    if (!root || process.platform !== 'darwin') return [];
+    const homes = join(dirname(this.agentRuntimeDir('agent')), '*', '.codex');
+    return [join(homes, 'config.toml'), join(homes, 'environments.toml'), '/private/tmp/mosbius-codex-*'];
   }
 
   private exposeCodexDataDirs(home: string, userHome: string, agentId: string): void {
@@ -2742,8 +3024,9 @@ export class HiveManager {
 
     for (const entry of readdirSync(agents, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      for (const kind of ['sessions', 'archived_sessions'] as const) {
-        const source = join(agents, entry.name, '.codex', kind);
+      const homes = [join(agents, entry.name, '.codex'), ...(isSafeId(entry.name) ? [this.codexHomeOf(entry.name)] : [])];
+      for (const source of homes.flatMap((home) => (['sessions', 'archived_sessions'] as const).map((kind) => join(home, kind)))) {
+        const kind = basename(source) as 'sessions' | 'archived_sessions';
         try {
           if (!lstatSync(source).isSymbolicLink()) continue;
           const target = realpathSync(source);
@@ -2901,8 +3184,8 @@ export class HiveManager {
     const root = this.root();
     if (!root) return;
     try {
-      const shim = join(root, 'bin', 'grok-hook.cjs');
-      mkdirSync(join(root, 'bin'), { recursive: true });
+      const shim = join(this.shimDir()!, 'grok-hook.cjs');
+      mkdirSync(this.shimDir()!, { recursive: true });
       writeFileSync(shim, GROK_HOOK_SHIM, 'utf8');
       const tool = (matcher?: string) => ({
         ...(matcher ? { matcher } : {}),
@@ -3208,9 +3491,9 @@ export class HiveManager {
   // The gc still happens — this only stops it from outliving the command that
   // triggered it, which is what "single committer" was supposed to mean.
   private git(args: string[], cwd: string): { ok: boolean; out: string; err: string } {
-    const res = spawnSync('git', ['-c', 'commit.gpgsign=false', '-c', 'gc.autoDetach=false', '-c', 'user.name=Hive', '-c', 'user.email=hive@local', ...args], {
-      cwd, encoding: 'utf8', timeout: 8000
-    });
+    // the hive's repository takes no settings from elsewhere and nothing in it can run a program (security/safeGit.ts)
+    const run = ownRepositoryGit(['-c', 'gc.autoDetach=false', '-c', 'user.name=Hive', '-c', 'user.email=hive@local', ...args]);
+    const res = spawnSync(run.file, run.args, { cwd, env: run.env, encoding: 'utf8', timeout: 8000 });
     return { ok: res.status === 0, out: res.stdout ?? '', err: res.stderr ?? '' };
   }
 
@@ -3453,10 +3736,10 @@ the hive root:
 \`\`\`json
 {
   "objective": "what the worker must do (required)",
-  "cwd": "/absolute/path/to/the/repo (required)",
+  "cwd": "/absolute/path/to/the/repo (required; a folder the human started an agent in, or inside it)",
   "name": "display name (optional)",
-  "command": "engine CLI (optional; overrides the provider default)",
-  "provider": "claude | codex | cursor | antigravity | … (optional; selects its default CLI when command is omitted)",
+  "command": "claude or codex, or the configured default command (optional)",
+  "provider": "claude | codex (optional; selects its default CLI when command is omitted)",
   "model": "model override (optional)",
   "isolate": true,
   "tokenCap": 0,
@@ -3471,6 +3754,10 @@ The harness polls that directory, spawns \`worker-<id>\`, and moves the request 
 defaults to true, giving the worker its own git worktree. \`slack\` routes its failures back to a
 thread. This is the ONLY spawn route you can complete on your own: a hire manifest under
 \`research/hires/\` needs the human to confirm it in the UI.
+
+The app only starts Claude Code, Codex or the human\x27s configured default command, with no option
+but the model and the reasoning effort; permission options are ignored, since the automatic-mode
+setting decides them. Only your session can write this queue.
 
 \`character\` and \`accent\` set how the worker looks on the office floor, and both are optional.
 Naming a worker after a cast member already gets you that avatar, so you only need \`character\` when
@@ -3513,7 +3800,16 @@ process.stdin.on('data', (d) => { data += d; });
 process.stdin.on('end', () => {
   let payload = {};
   try { payload = JSON.parse(data || '{}'); } catch (_) {}
-  if (!payload.agent_id) payload.agent_id = process.env.AGENT_ID || null;
+  // The app's id for this process always wins: the operator's controls are keyed by it. An event from one of the
+  // agent's own subagents (Claude Code and Codex put the subagent's id in agent_id) keeps that id beside it.
+  const own = process.env.AGENT_ID || null;
+  delete payload.subagent_id;
+  if (own) {
+    if (typeof payload.agent_id === 'string' && payload.agent_id && payload.agent_id !== own) {
+      payload.subagent_id = payload.agent_id;
+    }
+    payload.agent_id = own;
+  }
   const sock = process.env.HIVE_SOCK;
   if (isStatus) {
     // Status-line mode: Claude Code pipes the session status JSON (incl.
@@ -3540,15 +3836,32 @@ process.stdin.on('end', () => {
     setTimeout(() => process.exit(0), 1500).unref();
     return;
   }
-  if (!sock) { process.exit(0); }
+  // A tool check fails closed: if the app cannot be asked, or does not answer properly, the call does not run.
+  const toolCheck = process.argv.includes('--tool-check') || payload.hook_event_name === 'PreToolUse';
   let resp = '';
-  const done = (code) => { if (resp) process.stdout.write(resp); process.exit(code); };
+  let answered = false;
+  const answer = (why) => {
+    if (answered) return;
+    answered = true;
+    let out = resp;
+    if (toolCheck) {
+      let valid = false;
+      try { const r = JSON.parse(resp); valid = r !== null && typeof r === 'object' && !Array.isArray(r); } catch (_) {}
+      if (!valid) {
+        out = JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
+          permissionDecisionReason: 'Mosbius & Co could not check this tool call (' + why + '), so it was not allowed to run.' } });
+      }
+    }
+    if (out) process.stdout.write(out, () => process.exit(0));
+    else process.exit(0);
+  };
+  if (!sock) { answer('no connection to the app'); return; }
   const c = net.createConnection(sock, () => c.write(JSON.stringify(payload) + '\\n'));
   c.setEncoding('utf8');
   c.on('data', (d) => { resp += d; });
-  c.on('end', () => done(0));
-  c.on('error', () => process.exit(0));
-  setTimeout(() => process.exit(0), 5000).unref();
+  c.on('end', () => answer('no answer'));
+  c.on('error', () => answer('the connection failed'));
+  setTimeout(() => answer('no answer in time'), 5000).unref();
 });
 `;
 
@@ -3589,7 +3902,14 @@ process.stdin.on('end', () => {
     tool_input: tc.args
   };
   let resp = '';
+  // a tool check fails closed: no proper answer from the app means the call does not run
+  const refuse = (cause) => {
+    const why = 'Mosbius & Co could not check this tool call (' + cause + '), so it was not allowed to run.';
+    if (event === 'PreToolUse') { try { process.stdout.write(JSON.stringify({ decision: 'deny', reason: why })); } catch (_) {} }
+    process.exit(0);
+  };
   const done = () => {
+    if (event === 'PreToolUse') { try { const a = JSON.parse(resp); if (!a || typeof a !== 'object') return refuse('no answer'); } catch (_) { return refuse('no answer'); } }
     // Translate the HookServer's Claude-shaped reply into agy's contract. CRITICAL:
     // agy treats ANY object written to stdout as a decision and FAIL-CLOSES (an
     // empty/decision-less object = DENY). So emit JSON ONLY when there's a real
@@ -3610,9 +3930,9 @@ process.stdin.on('end', () => {
     c.setEncoding('utf8');
     c.on('data', (d) => { resp += d; });
     c.on('end', done);
-    c.on('error', () => process.exit(0));
-    setTimeout(() => process.exit(0), 5000).unref();
-  } catch (_) { process.exit(0); }
+    c.on('error', () => refuse('the connection failed'));
+    setTimeout(() => refuse('no answer in time'), 5000).unref();
+  } catch (_) { refuse('the connection failed'); }
 });
 `;
 
@@ -3963,7 +4283,14 @@ process.stdin.on('end', () => {
     agent_id: agentId
   };
   let resp = '';
+  // a tool check fails closed: no proper answer from the app means the call does not run
+  const refuse = (cause) => {
+    const why = 'Mosbius & Co could not check this tool call (' + cause + '), so it was not allowed to run.';
+    if (payload.hook_event_name === 'PreToolUse') { try { process.stdout.write(JSON.stringify({ decision: 'deny', reason: why })); } catch (_) {} }
+    process.exit(0);
+  };
   const done = () => {
+    if (payload.hook_event_name === 'PreToolUse') { try { const a = JSON.parse(resp); if (!a || typeof a !== 'object') return refuse('no answer'); } catch (_) { return refuse('no answer'); } }
     let out = null;
     try {
       const r = JSON.parse(resp || '{}');
@@ -3983,9 +4310,9 @@ process.stdin.on('end', () => {
     c.setEncoding('utf8');
     c.on('data', (d) => { resp += d; });
     c.on('end', done);
-    c.on('error', () => process.exit(0));
-    setTimeout(() => process.exit(0), 5000).unref();
-  } catch (_) { process.exit(0); }
+    c.on('error', () => refuse('the connection failed'));
+    setTimeout(() => refuse('no answer in time'), 5000).unref();
+  } catch (_) { refuse('the connection failed'); }
 });
 `;
 
@@ -4037,7 +4364,14 @@ process.stdin.on('end', () => {
     message: grok.message
   };
   let resp = '';
+  // a tool check fails closed: no proper answer from the app means the call does not run
+  const refuse = (cause) => {
+    const why = 'Mosbius & Co could not check this tool call (' + cause + '), so it was not allowed to run.';
+    if (payload.hook_event_name === 'PreToolUse') { try { process.stdout.write(JSON.stringify({ decision: 'deny', reason: why })); } catch (_) {} }
+    process.exit(0);
+  };
   const done = () => {
+    if (payload.hook_event_name === 'PreToolUse') { try { const a = JSON.parse(resp); if (!a || typeof a !== 'object') return refuse('no answer'); } catch (_) { return refuse('no answer'); } }
     let out = null;
     try {
       const r = JSON.parse(resp || '{}');
@@ -4057,8 +4391,8 @@ process.stdin.on('end', () => {
     c.setEncoding('utf8');
     c.on('data', (d) => { resp += d; });
     c.on('end', done);
-    c.on('error', () => process.exit(0));
-    setTimeout(() => process.exit(0), 5000).unref();
-  } catch (_) { process.exit(0); }
+    c.on('error', () => refuse('the connection failed'));
+    setTimeout(() => refuse('no answer in time'), 5000).unref();
+  } catch (_) { refuse('the connection failed'); }
 });
 `;

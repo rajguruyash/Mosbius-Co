@@ -9,6 +9,8 @@
  * itself just emptied.
  */
 
+import { isSafeId } from './typedText';
+
 /** The fixed head of every nudge; the ids that follow differ per nudge. */
 const NUDGE_HEAD = 'You have new hive inbox message(s)';
 
@@ -23,7 +25,9 @@ const NUDGE_HEAD = 'You have new hive inbox message(s)';
  * reading the directory, so the text must never invite it to stop at the ids.
  */
 export function inboxNudgeText(ids: string[]): string {
-  const named = ids.length ? ` — at least: ${ids.join(', ')}` : '';
+  // the ids are typed into a terminal: only safe ones are named (an agent chooses its messages' ids)
+  const safe = ids.filter(isSafeId);
+  const named = safe.length ? ` — at least: ${safe.join(', ')}` : '';
   return `${NUDGE_HEAD}${named}. Read your inbox, act on what is pending there, and move handled ones to inbox/.done/. Your inbox directory is authoritative: work everything still pending in it, and if a named id is already in inbox/.done/ you handled it on an earlier turn and can ignore that one. Act autonomously; only message god if you genuinely need a decision.`;
 }
 

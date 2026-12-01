@@ -61,15 +61,16 @@ async function spawnWithEverything(home) {
       : undefined),
     denyReadPaths: [vault.root(), path.join(home, 'userData', 'integration-secrets.json')]
   });
-  return { hive, inj, vault, hiveRoot: path.join(home, 'hive'), agentDir: path.join(home, 'hive/agents/a1') };
+  // agentDir: the agent's folder in the hive; ownDir: where the app keeps its settings and tool config
+  return { hive, inj, vault, hiveRoot: path.join(home, 'hive'), agentDir: path.join(home, 'hive/agents/a1'), ownDir: hive.agentRuntimeDir('a1') };
 }
 
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' });
 
 test('no credential is ever committed to the hive repository', async (t) => {
   const home = tmpHome(t);
-  const { hive, hiveRoot, agentDir } = await spawnWithEverything(home);
-  const cfg = path.join(agentDir, 'mcp-config.json');
+  const { hive, hiveRoot, ownDir } = await spawnWithEverything(home);
+  const cfg = path.join(ownDir, 'mcp-config.json');
   const text = fs.readFileSync(cfg, 'utf8');
   assert.match(text, /"mosbius-github"/, 'precondition: the config really does hold an entry for the credentialed server');
   assert.match(text, new RegExp(CAP), 'precondition: ... carrying the capability');
@@ -100,8 +101,9 @@ test('the miner is told to skip the agent MCP config, so it is never indexed int
 
 test('a config that an older build already committed is dropped from the index', async (t) => {
   const home = tmpHome(t);
-  const { hive, hiveRoot, agentDir } = await spawnWithEverything(home);
-  // Recreate the bug: force-add the file as a build without the ignore line did.
+  const { hive, hiveRoot, agentDir, ownDir } = await spawnWithEverything(home);
+  // Recreate the bug: an older build kept the file in the hive and force-added it, without the ignore line.
+  fs.copyFileSync(path.join(ownDir, 'mcp-config.json'), path.join(agentDir, 'mcp-config.json'));
   git(hiveRoot, 'add', '-f', 'agents/a1/mcp-config.json');
   git(hiveRoot, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'old build');
   assert.ok(git(hiveRoot, 'ls-files').includes('mcp-config.json'), 'precondition');
@@ -111,13 +113,13 @@ test('a config that an older build already committed is dropped from the index',
   fresh.commit('next commit');
   assert.equal(git(hiveRoot, 'ls-files').includes('mcp-config.json'), false,
     'git keeps recording a file it already tracks, whatever .gitignore says');
-  assert.ok(fs.existsSync(path.join(agentDir, 'mcp-config.json')), 'the file itself must stay: the agent is using it');
+  assert.ok(fs.existsSync(path.join(ownDir, 'mcp-config.json')), 'the file in use must stay: the agent is using it');
 });
 
 test('a bridged server puts no secret in the agent config, its arguments or its environment', async (t) => {
   const home = tmpHome(t);
-  const { inj, agentDir } = await spawnWithEverything(home);
-  const cfgText = fs.readFileSync(path.join(agentDir, 'mcp-config.json'), 'utf8');
+  const { inj, ownDir } = await spawnWithEverything(home);
+  const cfgText = fs.readFileSync(path.join(ownDir, 'mcp-config.json'), 'utf8');
   const gmail = JSON.parse(cfgText).mcpServers['mosbius-gmail'];
   assert.ok(gmail, 'precondition: gmail is configured');
   const bridgeText = JSON.stringify(gmail);
@@ -131,13 +133,15 @@ test('a bridged server puts no secret in the agent config, its arguments or its 
 
 test('the agent is denied reads of the vault, the secret file and its own MCP config', async (t) => {
   const home = tmpHome(t);
-  const { vault, agentDir } = await spawnWithEverything(home);
-  const settings = JSON.parse(fs.readFileSync(path.join(agentDir, 'settings.json'), 'utf8'));
+  const { hive, vault, ownDir } = await spawnWithEverything(home);
+  const settings = JSON.parse(fs.readFileSync(path.join(ownDir, 'settings.json'), 'utf8'));
   // Phase 3: the MCP config can carry this agent's capability for the in-app broker, which works
   // within THAT agent's grants, so no agent may read another's either (a pattern for the ones that
   // do not exist yet; the sandbox is also given each one that does).
-  const others = path.join(home, 'hive', 'agents', '*', 'mcp-config.json');
-  const want = [vault.root(), path.join(home, 'userData', 'integration-secrets.json'), path.join(agentDir, 'mcp-config.json'), others];
+  const others = path.join(hive.runtimeRoot(), 'agents', '*', 'mcp-config.json');
+  // on macOS also every Codex agent's settings and sockets: they hold the key to its command server
+  const codex = process.platform === 'darwin' ? [path.join(hive.runtimeRoot(), 'agents', '*', '.codex', 'config.toml'), path.join(hive.runtimeRoot(), 'agents', '*', '.codex', 'environments.toml'), '/private/tmp/mosbius-codex-*'] : [];
+  const want = [vault.root(), path.join(home, 'userData', 'integration-secrets.json'), path.join(ownDir, 'mcp-config.json'), others, ...codex];
   // OS-enforced for sandboxed shell commands…
   assert.deepEqual(settings.sandbox.filesystem.denyRead, want);
   // …and by rule for the file tools, which run outside the sandbox. `//` is
@@ -146,7 +150,8 @@ test('the agent is denied reads of the vault, the secret file and its own MCP co
     assert.ok(settings.permissions.deny.includes(`Read(/${p})`), `no Read rule for ${p}`);
     assert.ok(settings.permissions.deny.includes(`Read(/${p}/**)`), `no Read rule under ${p}`);
   }
-  for (const rule of settings.permissions.deny) assert.match(rule, /^Read\(\/\//);
+  // every rule is a Read rule for a secret, or an Edit rule over the app's own files and the folders that run programs
+  for (const rule of settings.permissions.deny) assert.match(rule, /^(Read|Edit)\(\/\/|^Edit\(\*\*\/\.(git\/(hooks\/\*\*|config(\.worktree)?|modules\/\*\*\/(config|hooks\/\*\*))|mcp\.json|codex\/\*\*)\)$/);
   // the vault must not also be somewhere the agent is told it may write
   assert.equal(settings.sandbox.filesystem.allowWrite.some((d) => vault.root().startsWith(d + path.sep) || d === vault.root()), false);
 });

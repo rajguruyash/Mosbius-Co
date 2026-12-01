@@ -65,7 +65,7 @@ test('an MCP capability is minted only for an agent that was granted something, 
 });
 
 test('Claude: the agent\'s own MCP config, and every other agent\'s, are on its deny-read list', () => {
-  assert.match(hive, /join\(dir, 'mcp-config\.json'\), \.\.\.this\.otherAgentMcpConfigs\(root, meta\.id\)/);
+  assert.match(hive, /this\.mcpConfigPath\(meta\.id\), \.\.\.this\.otherAgentMcpConfigs\(meta\.id\)/);
   assert.match(hive, /private otherAgentMcpConfigs\(/);
 });
 

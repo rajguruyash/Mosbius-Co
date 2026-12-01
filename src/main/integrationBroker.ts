@@ -54,6 +54,8 @@ export interface IntegrationBrokerExtras {
    * capability-only behaviour, which exists so that behaviour stays testable on its own.
    */
   rest?: Pick<RestRouteDeps, 'grants' | 'audit' | 'now'>;
+  /** Agents the operator has paused or halted: refused while they are. */
+  held?: (agentId: string) => boolean;
 }
 
 export class IntegrationBroker {
@@ -75,8 +77,15 @@ export class IntegrationBroker {
     this.core = new BrokerCore({
       registry: this.registry,
       routes,
-      notFoundMessage: 'expected /i/<integrationId>/<path>'
+      notFoundMessage: 'expected /i/<integrationId>/<path>',
+      held: extras.held
     });
+  }
+
+  /** Pause or Halt: cut what the agent is doing here now, including the app-run servers working for it. */
+  stopRequests(agentId: string): void {
+    this.core.cutAgent(agentId);
+    this.mcpRoute?.stopHosted(agentId);
   }
 
   /** Bind a loopback port (0 ⇒ OS-assigned). Resolves the bound port. */

@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { PixelBadge } from './PixelBadge';
 import { PixelButton } from './PixelButton';
 import { PtyTerminalView } from './PtyTerminalView';
+import { AddShellButton, AgentTerminals } from './AgentTerminals';
 import { terminalInstanceKey } from './terminalRecovery';
 import { MessageQueueComposer } from './MessageQueueComposer';
 import { AgentControlStrip } from './AgentControlStrip';
@@ -586,6 +587,7 @@ export function FullscreenTerminal({ config }: FullscreenTerminalProps) {
               <AgentControlStrip key={agent.id} agentId={agent.id} />
 
               <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+                <AgentTerminals agent={agent}>
                 <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
                   <PtyTerminalView
                     key={terminalInstanceKey(agent.ptyId, agent.terminalGeneration)}
@@ -603,6 +605,7 @@ export function FullscreenTerminal({ config }: FullscreenTerminalProps) {
                   />
                 </div>
                 <MessageQueueComposer agent={agent} />
+                </AgentTerminals>
               </div>
             </>
           )}
@@ -1010,6 +1013,7 @@ function Header({ agent, onEdit }: { agent: Agent; onEdit: () => void }) {
             HUD stays Ted-only (it belongs to his card). */}
         <RealtimeMichaelToggle />
         {agent.isGod && <CostHud compact />}
+        <AddShellButton agent={agent} style={{ height: 24, boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)', background: 'var(--cth-paper-100)' }} />
         <PixelButton variant="secondary" size="sm" onClick={openTerminal} disabled={openState === 'opening'}>
           <span
             className="cth-tip cth-tip-wrap"

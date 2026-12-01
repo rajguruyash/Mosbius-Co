@@ -33,7 +33,9 @@
   // whole building — the apartment, the pub beneath it and the stoop — is in
   // one shot, with enough road for a passing cab.
   const CROP_Y = 18;
-  const VIEW_H = 284;
+  // The frame runs to the bottom of the picture, so the road and the whole cab on it are in shot (the cab is 62 pixels tall).
+  const VIEW_H = 334;
+  const CAB_Y = 258;                    // the cab's top edge, in frame pixels: it sits on the road, wheels clear of the bottom
 
   const SIDEWALK = 264;                 // where the cast's feet sit on the pavement
   const top = (feet) => feet - CROP_Y - M.CELL.h;
@@ -290,7 +292,7 @@
         ctx.restore();
       }
 
-      if (cabWait <= 0) M.cab(ctx, cabImg, cabX, SIDEWALK - CROP_Y + 26, s, cabDir === -1);
+      if (cabWait <= 0) M.cab(ctx, cabImg, cabX, CAB_Y, s, cabDir === -1);
 
       // Ted's umbrella, carried at his side when he is on the pavement.
       const ted = actors[0];

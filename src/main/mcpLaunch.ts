@@ -15,9 +15,12 @@
  * server. A variable set that way is not in the initial environment block the OS reports. The launcher
  * is plain text with no secret in it, so it may appear in the argument list.
  */
-import { isAbsolute } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
 import type { McpCatalogEntry } from '../shared/mcpCatalog';
 import type { StdioLaunch } from './broker/stdio-host';
+import { gitServerLaunch } from './security/safeGit';
 
 /** Run as `node -e <this> <server.js> [server args]`. Reads `{NAME: value}` from fd 3, sets it in-process, runs the server. */
 export const NODE_SECRET_LAUNCHER = [
@@ -27,6 +30,30 @@ export const NODE_SECRET_LAUNCHER = [
   "const a=process.argv.slice(1);const bin=a[0];process.argv=[process.argv[0],bin,...a.slice(1)];",
   "import(pathToFileURL(bin).href).catch((e)=>{process.stderr.write(String(e&&e.message||e)+'\\n');process.exit(1)});"
 ].join('');
+
+/** The Python a virtual environment's script runs under, and where that Python is installed. */
+const pythons = new Map<string, { executable: string; prefix: string }>();
+function pythonOf(script: string): { executable: string; prefix: string } | undefined {
+  const executable = join(dirname(script), 'python');
+  const known = pythons.get(executable);
+  if (known) return known;
+  if (!existsSync(executable)) return undefined;
+  // isolated and started from `/`: nothing of a project is read
+  const r = spawnSync(executable, ['-I', '-c', 'import sys; print(sys.base_prefix)'], { cwd: '/', encoding: 'utf8', timeout: 8000 });
+  const prefix = r.status === 0 ? r.stdout.trim() : '';
+  if (!isAbsolute(prefix)) return undefined;
+  const found = { executable, prefix };
+  pythons.set(executable, found);
+  return found;
+}
+
+/** A local server that runs git on the agent's repository (the git server) is started so that neither the repository
+ *  nor its own library can run a program (security/safeGit.ts). Undefined: it cannot be started safely. */
+export function serverLaunch(entry: McpCatalogEntry, launch: StdioLaunch): StdioLaunch | undefined {
+  if (entry.id !== 'git') return launch;
+  const safe = gitServerLaunch(launch, process.platform === 'darwin' ? pythonOf(launch.command) : undefined);
+  return safe && { ...launch, ...safe };
+}
 
 export function resolveLaunch(
   entry: McpCatalogEntry,

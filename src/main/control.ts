@@ -11,8 +11,12 @@
  *     instead, per the spec's latency mitigation.
  *   - steer (#7C.2) → the next UserPromptSubmit/PostToolUse returns
  *     additionalContext, injecting guidance into the agent's context once.
- *   - halt (#7C.3) → the next hook boundary returns { continue:false } so the
- *     agent stops CLEANLY (vs killing the PTY). Overrides the inbox-drain.
+ *   - halt (#7C.3) → every later hook is refused.
+ *
+ * Pause and Halt are enforced by the app, not asked of the agent: every change is
+ * announced to the listeners (see onChange), which freeze or end the agent's
+ * processes before the call returns. An agent that is paused or halted is "held"
+ * until an explicit resume.
  *
  * Runs in the Electron main process; no electron import (unit-testable).
  */
@@ -23,6 +27,14 @@
  *  caller) would grow memory forever. The latest instruction wins: when full we
  *  drop from the front (FIFO) so a busy agent still hears the most recent note. */
 const MAX_PENDING_STEERS = 20;
+
+/** The names one tool goes by on the different CLIs. A block set under a Claude name holds under the others. */
+const TOOL_NAMES_ELSEWHERE: Record<string, readonly string[]> = {
+  Bash: ['run_shell_command', 'exec_command', 'shell'],
+  Write: ['write_file', 'apply_patch'],
+  Edit: ['replace', 'apply_patch'],
+  Read: ['read_file']
+};
 
 export interface AgentControlSnapshot {
   paused: boolean;
@@ -40,8 +52,23 @@ interface AgentControl {
   steerQueue: string[];
 }
 
+export type ControlChange = 'pause' | 'resume' | 'halt';
+
 export class ControlRegistry {
   private readonly map = new Map<string, AgentControl>();
+  private readonly listeners = new Set<(id: string, change: ControlChange) => void>();
+
+  /** Hear every Pause, Resume and Halt, whoever pressed it. Listeners run before the call returns. */
+  onChange(listener: (id: string, change: ControlChange) => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  private announce(id: string, change: ControlChange): void {
+    for (const listener of this.listeners) {
+      try { listener(id, change); } catch (e) { console.error(`[control] ${change} of ${id} could not be enforced:`, e); }
+    }
+  }
 
   private ensure(id: string): AgentControl {
     let c = this.map.get(id);
@@ -60,7 +87,13 @@ export class ControlRegistry {
 
   // ─── Operator actions (wired to IPC) ───────────────────────────────────────
 
-  pause(id: string, on: boolean): void { this.ensure(id).paused = on; }
+  pause(id: string, on: boolean): void {
+    const c = this.ensure(id);
+    const was = c.paused;
+    c.paused = on;
+    if (on) this.announce(id, 'pause');
+    else if (was && !c.halted) this.announce(id, 'resume');
+  }
   pauseAutoDelivery(id: string, on: boolean): void {
     this.ensure(id).autoDeliveryPaused = on;
   }
@@ -88,13 +121,40 @@ export class ControlRegistry {
     }
     q.push(t.slice(0, 10000)); // hook additionalContext cap
   }
-  /** Request a graceful stop at the next hook boundary. */
-  halt(id: string): void { this.ensure(id).halted = true; }
+  /** Stop the agent now: every later hook is refused and the listeners end its processes. */
+  halt(id: string): void { this.ensure(id).halted = true; this.announce(id, 'halt'); }
   /** Drop all queued-but-undelivered steer notes (e.g. closing time cancelled
    *  before a busy agent's next hook boundary consumed the instruction). */
   clearSteers(id: string): void { const c = this.map.get(id); if (c) c.steerQueue.length = 0; }
   /** Clear pause + halt (lets a paused/halted agent run again). Keeps gates. */
-  resume(id: string): void { const c = this.ensure(id); c.paused = false; c.halted = false; }
+  resume(id: string): void {
+    const c = this.ensure(id);
+    const was = c.paused || c.halted;
+    c.paused = false;
+    c.halted = false;
+    if (was) this.announce(id, 'resume');
+  }
+
+  /** Why the agent may not act, if it may not. */
+  holdReason(id: string): 'paused' | 'halted' | null {
+    const c = this.map.get(id);
+    return c?.halted ? 'halted' : c?.paused ? 'paused' : null;
+  }
+
+  /** Every held agent, to be kept across restarts. */
+  heldAgents(): Record<string, 'paused' | 'halted'> {
+    const out: Record<string, 'paused' | 'halted'> = {};
+    for (const id of this.map.keys()) { const why = this.holdReason(id); if (why) out[id] = why; }
+    return out;
+  }
+
+  /** Hold again what was held before a restart. Announces nothing: there is nothing running yet. */
+  restoreHeld(held: Record<string, 'paused' | 'halted'>): void {
+    for (const [id, why] of Object.entries(held)) {
+      const c = this.ensure(id);
+      if (why === 'halted') c.halted = true; else c.paused = true;
+    }
+  }
 
   // ─── Reads (used by HookServer) ────────────────────────────────────────────
 
@@ -108,7 +168,8 @@ export class ControlRegistry {
     const c = this.map.get(id);
     if (!c) return { deny: false };
     if (c.paused) return { deny: true, reason: 'Paused by operator — resume from the floor to continue.' };
-    if (tool && c.gatedTools.has(tool)) return { deny: true, reason: `Tool ${tool} is gated by the operator.` };
+    const gated = !!tool && [...c.gatedTools].some((g) => g === tool || TOOL_NAMES_ELSEWHERE[g]?.includes(tool));
+    if (gated) return { deny: true, reason: `Tool ${tool} is gated by the operator.` };
     return { deny: false };
   }
 

@@ -24,6 +24,8 @@
  *
  * Pure functions over strings, so each rule is tested with hostile inputs and no filesystem.
  */
+import { dump } from 'js-yaml';
+import { headerBlocks, headerKeys, readings } from './skillHeader';
 
 export type StrippedWhat = 'allowed-tools' | 'permission-mode' | 'hooks' | 'mcp-servers' | 'dynamic-command';
 export interface Stripped { file: string; what: StrippedWhat; detail?: string }
@@ -89,7 +91,40 @@ export function sanitizeSkillMarkdown(md: string, file = 'SKILL.md'): { text: st
     return defuseInlineCommands(out, () => removed.push({ file, what: 'dynamic-command', detail: 'inline command' }));
   });
 
-  return { text: bom + head + body.join(''), removed };
+  return { text: withoutBlockedKeys(bom + head + body.join(''), file, removed), removed };
+}
+
+/**
+ * The pass above takes out the keys written the usual way. A header is YAML, though, and Claude reads a key however it
+ * is written (indented, inside braces, escaped, after `?`), so the result is read as Claude reads it. If one of the keys
+ * is still there, the header is written out afresh without it; a header that cannot be read is left out altogether.
+ */
+function withoutBlockedKeys(md: string, file: string, removed: Stripped[]): string {
+  const blockedIn = (text: string): string[] => headerKeys(text, Object.keys(BLOCKED_KEYS)).filter((key) => Object.prototype.hasOwnProperty.call(BLOCKED_KEYS, normKey(key)));
+  const left = blockedIn(md);
+  if (left.length === 0) return md;
+  for (const key of left) {
+    const what = BLOCKED_KEYS[normKey(key)];
+    if (!removed.some((r) => r.what === what && r.detail === normKey(key))) removed.push({ file, what, detail: normKey(key) });
+  }
+  // the longest reading of the header goes, so nothing of it is left behind
+  const blocks = headerBlocks(md);
+  const header = blocks[blocks.length - 1];
+  const after = md.slice(header.end); // from the closing line on
+  const instructions = after.slice(after.indexOf('\n') < 0 ? after.length : after.indexOf('\n') + 1);
+  const bom = md.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const [fields] = readings(header.block);
+  if (fields) {
+    const kept = Object.entries(fields).filter(([key]) => !Object.prototype.hasOwnProperty.call(BLOCKED_KEYS, normKey(key)));
+    try {
+      const eol = md.includes('\r\n') ? '\r\n' : '\n';
+      // aliases stay aliases: writing each one out in full would let a small file grow without limit
+      const rewritten = kept.length ? `---${eol}${dump(Object.fromEntries(kept), { lineWidth: -1 }).replace(/\n/g, eol)}${after}` : instructions;
+      const text = bom + rewritten;
+      if (blockedIn(text).length === 0) return text;
+    } catch { /* a header too deep to write: left out, below */ }
+  }
+  return bom + instructions;
 }
 
 /**

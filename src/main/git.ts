@@ -1,12 +1,40 @@
 import { spawn } from 'node:child_process';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import { openForRead, safeResolve } from './fs';
+import { repositoryGit, type Command } from './security/safeGit';
+import { real } from './security/filePolicy';
 
-/** Run git in `cwd` with `args`. Returns stdout text or an error. */
-function runGit(cwd: string, args: string[], timeoutMs = 8000): Promise<{
+/** Run git in `cwd` with `args`. Returns stdout text or an error. Nothing the repository or the environment names
+ *  can run (security/safeGit.ts). */
+/**
+ * For a folder in a linked worktree: the shared git folder, the worktree's own part of it, and the branches checked out
+ * in other worktrees (a sandboxed agent may not move those). Null for any other folder.
+ */
+export async function linkedWorktree(cwd: string): Promise<{ common: string; own: string; worktree: string; protectedBranches: string[] } | null> {
+  const dirs = await runGit(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir', '--git-dir', '--show-toplevel']);
+  if (!dirs.ok) return null;
+  const [common, own, top] = dirs.stdout.split('\n').map((s) => s.trim());
+  if (!common || !own || !top || real(common) === real(own)) return null;
+  const list = await runGit(cwd, ['worktree', 'list', '--porcelain']);
+  if (!list.ok) throw new Error(`the worktree's branches could not be listed: ${list.error}`);
+  const protectedBranches: string[] = [];
+  let tree = '';
+  for (const line of list.stdout.split('\n')) {
+    if (line.startsWith('worktree ')) tree = line.slice('worktree '.length);
+    else if (line.startsWith('branch refs/heads/') && real(tree) !== real(top)) protectedBranches.push(line.slice('branch refs/heads/'.length));
+  }
+  return { common, own, worktree: top, protectedBranches };
+}
+
+async function runGit(cwd: string, args: string[], timeoutMs = 8000): Promise<{
   ok: true; stdout: string;
 } | { ok: false; error: string }> {
+  let run: Command;
+  try { run = await repositoryGit(cwd, args); } catch (e) { return { ok: false, error: (e as Error).message }; }
   return new Promise((resolve) => {
-    const proc = spawn('git', args, { cwd });
+    const proc = spawn(run.file, run.args, { cwd, env: run.env, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     const timer = setTimeout(() => {
@@ -99,7 +127,7 @@ export async function getLog(cwd: string, n: number): Promise<GitCommit[] | { er
   const sep = '\x1e';   // record separator
   const fsep = '\x1f';  // field separator
   const fmt = ['%H', '%P', '%s', '%an', '%at', '%D'].join(fsep) + sep;
-  const res = await runGit(cwd, ['log', '--all', `--max-count=${n}`, `--pretty=format:${fmt}`]);
+  const res = await runGit(cwd, ['log', '--all', '--no-show-signature', `--max-count=${n}`, `--pretty=format:${fmt}`]);
   if (!res.ok) return { error: res.error };
   const out: GitCommit[] = [];
   for (const rec of res.stdout.split(sep)) {
@@ -186,7 +214,7 @@ export async function getDiff(
   // HEAD side: `git show HEAD:<path>` — errors (untracked / new file) → no head version.
   let head = '';
   let headExists = false;
-  const show = await runGit(cwd, ['show', `HEAD:${relPath}`]);
+  const show = await runGit(cwd, ['show', '--no-ext-diff', '--no-textconv', `HEAD:${relPath}`]);
   if (show.ok) { head = show.stdout; headExists = true; }
 
   // Working side: read the on-disk file through the same guarded open as the file
@@ -257,97 +285,180 @@ function agentBranchFor(wtPath: string): string {
   return `agent/${slug}`;
 }
 
-/** Provision an isolated git worktree for an agent at `wtPath`, branching off
- *  `baseBranch`. Tries to create a fresh `agent/<id>` branch first; if that
- *  branch already exists, falls back to checking out `baseBranch` directly. */
+/** Provision an isolated git worktree for an agent at `wtPath`, on a branch of its own cut from `baseBranch`:
+ *  `agent/<folder>`, or the next free `agent/<folder>-2`, … when an earlier run left that branch (its commits stay).
+ *  The base branch itself is never checked out for an agent. */
 export async function addWorktree(
   cwd: string, wtPath: string, baseBranch: string
 ): Promise<{ ok: boolean; error?: string }> {
   const branch = agentBranchFor(wtPath);
-  const fresh = await runGit(cwd, ['worktree', 'add', wtPath, '-b', branch, baseBranch]);
-  if (fresh.ok) return { ok: true };
-  // Branch likely already exists (or the path is taken) — retry without -b.
-  const fallback = await runGit(cwd, ['worktree', 'add', wtPath, baseBranch]);
-  if (fallback.ok) return { ok: true };
-  return { ok: false, error: fallback.error };
+  for (let n = 1; n <= 50; n++) {
+    const name = n === 1 ? branch : `${branch}-${n}`;
+    if ((await runGit(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`])).ok) continue;
+    const res = await runGit(cwd, ['worktree', 'add', wtPath, '-b', name, baseBranch], 60_000);
+    return res.ok ? { ok: true } : { ok: false, error: res.error };
+  }
+  return { ok: false, error: `there are too many earlier branches named ${branch}` };
 }
 
-/** Best-effort removal of an agent's worktree. Forced so a dirty tree doesn't
- *  block teardown; failures are surfaced but callers may ignore them. */
+/** Remove a worktree's folder (its branch and commits stay). With `force`, uncommitted work in it is lost, so only a
+ *  deliberate deletion forces; without it git refuses a folder with changed or new files. Failures are returned. */
 export async function removeWorktree(
-  cwd: string, wtPath: string
+  cwd: string, wtPath: string, force = true
 ): Promise<{ ok: boolean; error?: string }> {
-  const res = await runGit(cwd, ['worktree', 'remove', '--force', wtPath]);
+  // given time: stopping git half way would leave a half-deleted folder
+  const res = await runGit(cwd, ['worktree', 'remove', ...(force ? ['--force'] : []), wtPath], 300_000);
   if (res.ok) return { ok: true };
   return { ok: false, error: res.error };
 }
 
-/** Does this worktree hold work that must NOT be auto-discarded? `keep` is true if
- *  the working tree is dirty (uncommitted/untracked changes) OR the branch has
- *  commits the base branch doesn't (un-integrated / would-be-PR commits). Ephemeral
- *  workers never push, so "commits ahead of base" is the local proxy for "un-pushed
- *  / open PR" work. Fails SAFE: any git query we can't run is treated as "there
- *  might be work" → keep, so an uncertain state never triggers an auto-remove. */
-export async function worktreeHasUnintegratedWork(
-  wtPath: string, baseBranch: string
-): Promise<{ keep: boolean; detail: string; branch: string; dirty: boolean; ahead: number }> {
-  const br = await getBranch(wtPath);
-  const branch = 'current' in br && br.current ? br.current : '(detached)';
-  // Uncommitted or untracked changes?
-  const status = await runGit(wtPath, ['status', '--porcelain']);
-  const dirty = status.ok ? status.stdout.trim().length > 0 : true; // unknown → assume dirty
-  // Commits on HEAD not reachable from the base branch?
-  let ahead = 0;
-  let aheadKnown = true;
-  const rl = await runGit(wtPath, ['rev-list', '--count', `${baseBranch}..HEAD`]);
-  if (rl.ok) {
-    const n = parseInt(rl.stdout.trim(), 10);
-    ahead = Number.isFinite(n) ? n : 0;
-  } else {
-    aheadKnown = false; // unknown → assume there is work
-  }
-  const keep = dirty || ahead > 0 || !aheadKnown;
-  const detail = `dirty=${dirty}, commitsAheadOf(${baseBranch})=${aheadKnown ? ahead : 'unknown'}`;
-  return { keep, detail, branch, dirty, ahead };
+/** What a worktree holds that deleting its folder would lose, or put out of reach. */
+export interface WorktreeContents {
+  branch: string | null;   // null: no branch checked out
+  changed: string[];       // tracked files changed, staged or in conflict
+  untracked: string[];
+  ignored: string[];       // files git ignores count too: nothing else holds them
+  nested: string[];        // repositories, worktrees and submodules inside: their own changes are not looked into
+  operation: string | null; // a merge, rebase, cherry-pick, revert or bisect that is not finished
+  loneCommits: number;     // commits no branch, tag or remote points to: only this folder keeps them
+  unmerged: number | null; // commits not in the base branch (only asked with a base)
+  unknown: string | null;  // a question git could not answer; the worktree then counts as holding work
 }
 
-/** Is this preserved worker worktree SAFE to garbage-collect — i.e. is its work
- *  fully integrated (or empty) with nothing uncommitted to lose? Used by the
- *  ephemeral-worker GC sweep, which must NEVER discard un-integrated work.
- *
- *  Returns `gc: true` ONLY when BOTH:
- *    (1) the working tree is clean (no uncommitted/untracked changes), AND
- *    (2) the worker's content is already in `baseBranch` — proven by EITHER
- *        commitsAheadOf(base) === 0 (HEAD reachable from base: fast-forward /
- *        plain merge, robust even after base advances) OR `git diff base HEAD`
- *        being empty (base's tree equals HEAD's tree: catches a SQUASH merge,
- *        which leaves the original commits unreachable so the ahead-count alone
- *        would never clear).
- *
- *  Fails SAFE in every other case: a dirty tree, un-integrated commits, OR any
- *  git query we can't run all yield `gc: false` (keep the worktree). This is the
- *  stronger sibling of `worktreeHasUnintegratedWork` — that gate decides whether
- *  to PRESERVE at teardown; this one decides whether a preserved worktree may now
- *  be reclaimed. */
+/** Anything in it that exists nowhere else. */
+export function holdsWork(c: WorktreeContents): boolean {
+  return !!c.unknown || !!c.operation || c.loneCommits > 0 || c.changed.length + c.untracked.length + c.ignored.length + c.nested.length > 0;
+}
+
+const OPERATIONS: [string, string][] = [['MERGE_HEAD', 'merge'], ['rebase-merge', 'rebase'], ['rebase-apply', 'rebase'], ['CHERRY_PICK_HEAD', 'cherry-pick'], ['REVERT_HEAD', 'revert'], ['BISECT_LOG', 'bisect']];
+const MOST_ENTRIES = 200_000;
+
+/** The app's own dependency link in a worktree (worktreeDeps.ts) is not the agent's work. */
+function isDependencyLink(wtPath: string, origin: string | undefined, entry: string): boolean {
+  if (!origin || entry !== 'node_modules') return false;
+  try {
+    const link = join(wtPath, entry);
+    return lstatSync(link).isSymbolicLink() && realpathSync(link) === realpathSync(join(origin, 'node_modules'));
+  } catch { return false; }
+}
+
+/** Folders below `wtPath` that are repositories or worktrees of their own. Links are not followed, and installed
+ *  packages are not searched (an installed package folder is reported as ignored or new files anyway). */
+async function repositoriesInside(wtPath: string): Promise<{ found: string[]; complete: boolean }> {
+  const found: string[] = [];
+  const queue = [''];
+  let seen = 0;
+  while (queue.length) {
+    const folder = queue.shift() as string;
+    const entries = await readdir(join(wtPath, folder), { withFileTypes: true });
+    if (folder && entries.some((e) => e.name === '.git')) { found.push(folder); continue; }
+    for (const e of entries) {
+      if (++seen > MOST_ENTRIES) return { found, complete: false };
+      if (e.isDirectory() && e.name !== '.git' && e.name !== 'node_modules') queue.push(folder ? `${folder}/${e.name}` : e.name);
+    }
+  }
+  return { found, complete: true };
+}
+
+/** Whether a folder holds anything but empty folders. Claude Code, for one, leaves an empty folder of its own in the
+ *  folder it works in, which git lists as ignored; it holds no work. */
+async function holdsFiles(folder: string): Promise<boolean> {
+  const queue = [folder];
+  let seen = 0;
+  while (queue.length) {
+    const here = queue.shift() as string;
+    for (const e of await readdir(here, { withFileTypes: true })) {
+      if (!e.isDirectory() || ++seen > MOST_ENTRIES) return true;
+      queue.push(join(here, e.name));
+    }
+  }
+  return false;
+}
+
+export async function inspectWorktree(wtPath: string, options: { base?: string; origin?: string } = {}): Promise<WorktreeContents> {
+  const c: WorktreeContents = { branch: null, changed: [], untracked: [], ignored: [], nested: [], operation: null, loneCommits: 0, unmerged: null, unknown: null };
+  const unknown = (what: string): void => { c.unknown ??= what; };
+  const branch = await runGit(wtPath, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+  if (branch.ok) c.branch = branch.stdout.trim() || null;
+
+  const status = await runGit(wtPath, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching'], 60_000);
+  if (!status.ok) unknown('its changes could not be read');
+  else {
+    const parts = status.stdout.split('\0');
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i].length < 4) continue;
+      const code = parts[i].slice(0, 2);
+      const folder = parts[i].endsWith('/');
+      const entry = parts[i].slice(3).replace(/\/$/, '');
+      if (code[0] === 'R' || code[0] === 'C') i++; // the next part is the name it came from
+      if ((code === '??' || code === '!!') && isDependencyLink(wtPath, options.origin, entry)) continue;
+      if ((code === '??' || code === '!!') && folder && !(await holdsFiles(join(wtPath, entry)).catch(() => true))) continue;
+      (code === '??' ? c.untracked : code === '!!' ? c.ignored : c.changed).push(entry);
+    }
+  }
+
+  const gitDir = await runGit(wtPath, ['rev-parse', '--path-format=absolute', '--git-dir']);
+  if (!gitDir.ok) unknown('its git data could not be found');
+  else c.operation = OPERATIONS.find(([marker]) => existsSync(join(gitDir.stdout.trim(), marker)))?.[1] ?? null;
+
+  const lone = await runGit(wtPath, ['rev-list', '--count', 'HEAD', '--not', '--branches', '--tags', '--remotes']);
+  if (lone.ok) c.loneCommits = Number.parseInt(lone.stdout.trim(), 10) || 0;
+  else unknown('its commits could not be read');
+
+  const staged = await runGit(wtPath, ['ls-files', '--stage', '-z']);
+  if (!staged.ok) unknown('its files could not be listed');
+  const submodules = staged.ok ? staged.stdout.split('\0').filter((l) => l.startsWith('160000 ')).map((l) => l.slice(l.indexOf('\t') + 1)) : [];
+  try {
+    const inside = await repositoriesInside(wtPath);
+    c.nested = [...new Set([...submodules, ...inside.found])].sort();
+    if (!inside.complete) unknown('it has too many files to look through');
+  } catch { unknown('its folders could not be read'); }
+
+  if (options.base) {
+    const ahead = await runGit(wtPath, ['rev-list', '--count', `${options.base}..HEAD`]);
+    if (ahead.ok) c.unmerged = Number.parseInt(ahead.stdout.trim(), 10) || 0;
+    else unknown(`it could not be compared with ${options.base}`);
+  }
+  return c;
+}
+
+function contentsDetail(c: WorktreeContents): string {
+  const parts = [
+    c.changed.length ? `${c.changed.length} changed` : '', c.untracked.length ? `${c.untracked.length} new` : '',
+    c.ignored.length ? `${c.ignored.length} ignored` : '', c.nested.length ? 'holds sub-repositories' : '',
+    c.operation ? `a ${c.operation} in progress` : '', c.loneCommits ? `${c.loneCommits} commit(s) on no branch` : '', c.unknown ?? ''
+  ].filter(Boolean);
+  return `dirty=${holdsWork(c)}${parts.length ? ` (${parts.join(', ')})` : ''}`;
+}
+
+/** Does this worktree hold work? `keep` is true when it holds anything that exists nowhere else (changed, new or
+ *  ignored files, repositories inside, an unfinished git operation, commits on no branch) OR its branch has commits the
+ *  base branch doesn't (un-integrated / would-be-PR commits). Ephemeral workers never push, so "commits ahead of base"
+ *  is the local proxy for "un-pushed / open PR" work. Fails SAFE: an unanswered git query counts as work. */
+export async function worktreeHasUnintegratedWork(
+  wtPath: string, baseBranch: string, origin?: string
+): Promise<{ keep: boolean; detail: string; branch: string; dirty: boolean; ahead: number }> {
+  const c = await inspectWorktree(wtPath, { base: baseBranch, origin });
+  const dirty = holdsWork(c);
+  const keep = dirty || c.unmerged === null || c.unmerged > 0;
+  const detail = `${contentsDetail(c)}, commitsAheadOf(${baseBranch})=${c.unmerged ?? 'unknown'}`;
+  return { keep, detail, branch: c.branch ?? '(detached)', dirty, ahead: c.unmerged ?? 0 };
+}
+
+/** May the clean-up remove this finished worker's worktree? Only when it holds nothing at all (see
+ *  {@link inspectWorktree}) AND its content is already in `baseBranch`: no commit ahead of it, or a tree identical to
+ *  it (a squash merge leaves the original commits unreachable). The branch itself is never deleted. Fails SAFE in every
+ *  other case. */
 export async function worktreeIsGcSafe(
   wtPath: string, baseBranch: string
 ): Promise<{ gc: boolean; detail: string }> {
-  // (1) Clean tree?
-  const status = await runGit(wtPath, ['status', '--porcelain']);
-  if (!status.ok) return { gc: false, detail: 'status query failed' };
-  if (status.stdout.trim().length > 0) return { gc: false, detail: 'working tree dirty' };
-  // (2a) HEAD fully reachable from base (ahead == 0)?
-  const rl = await runGit(wtPath, ['rev-list', '--count', `${baseBranch}..HEAD`]);
-  if (rl.ok) {
-    const n = parseInt(rl.stdout.trim(), 10);
-    if (Number.isFinite(n) && n === 0) return { gc: true, detail: `clean + 0 commits ahead of ${baseBranch}` };
-  }
-  // (2b) base tree identical to HEAD tree (squash-merge / equivalent content)?
+  const c = await inspectWorktree(wtPath, { base: baseBranch });
+  if (holdsWork(c)) return { gc: false, detail: contentsDetail(c) };
+  if (c.unmerged === 0) return { gc: true, detail: `holds nothing + 0 commits ahead of ${baseBranch}` };
   // `git diff --quiet <base> HEAD` → exit 0 (ok) means NO differences.
-  const diff = await runGit(wtPath, ['diff', '--quiet', baseBranch, 'HEAD']);
-  if (diff.ok) return { gc: true, detail: `clean + tree identical to ${baseBranch} (integrated/squashed)` };
-  // Either there are real un-integrated commits, or a query failed → keep.
-  return { gc: false, detail: `clean but content not yet in ${baseBranch}` };
+  const diff = await runGit(wtPath, ['diff', '--no-ext-diff', '--quiet', baseBranch, 'HEAD']);
+  if (diff.ok) return { gc: true, detail: `holds nothing + tree identical to ${baseBranch} (integrated/squashed)` };
+  return { gc: false, detail: `its content is not yet in ${baseBranch}` };
 }
 
 // ─── v0.3.4: history / compare / checkout plumbing (git visualization) ───────
@@ -367,7 +478,7 @@ export async function getLogGraph(cwd: string, n: number, skip = 0): Promise<Git
   const fsep = '\x1f';
   const fmt = ['%H', '%P', '%s', '%an', '%at', '%D'].join(fsep) + sep;
   const res = await runGit(cwd, [
-    'log', '--all', '--topo-order', `--max-count=${n}`, ...(skip > 0 ? [`--skip=${skip}`] : []),
+    'log', '--all', '--topo-order', '--no-show-signature', `--max-count=${n}`, ...(skip > 0 ? [`--skip=${skip}`] : []),
     `--pretty=format:${fmt}`
   ], 15000);
   if (!res.ok) return { error: res.error };
@@ -421,7 +532,7 @@ function parseNameStatusZ(stdout: string): GitCommitFile[] {
 /** Files touched by one commit (rename-aware). */
 export async function getCommitFiles(cwd: string, sha: string): Promise<GitCommitFile[] | { error: string }> {
   if (!isSafeRev(sha)) return { error: 'invalid revision' };
-  const res = await runGit(cwd, ['diff-tree', '--no-commit-id', '-r', '--root', '-z', '-M', '--name-status', sha, '--']);
+  const res = await runGit(cwd, ['diff-tree', '--no-ext-diff', '--no-textconv', '--no-commit-id', '-r', '--root', '-z', '-M', '--name-status', sha, '--']);
   if (!res.ok) return { error: res.error };
   return parseNameStatusZ(res.stdout);
 }
@@ -440,7 +551,7 @@ export async function getFileAtRev(cwd: string, rev: string, relPath: string): P
   if ((parseInt(size.stdout.trim(), 10) || 0) > MAX_SHOW_BYTES) {
     return { ok: false, error: 'file too large to diff (>2 MB)' };
   }
-  const res = await runGit(cwd, ['show', `${rev}:${relPath}`]);
+  const res = await runGit(cwd, ['show', '--no-ext-diff', '--no-textconv', `${rev}:${relPath}`]);
   if (!res.ok) return { ok: true, exists: false, isBinary: false, content: '' };
   if (res.stdout.includes('\0')) return { ok: true, exists: true, isBinary: true, content: '' };
   return { ok: true, exists: true, isBinary: false, content: res.stdout };
@@ -463,8 +574,8 @@ export async function compareRefs(cwd: string, base: string, head: string, mode:
   const mb = await runGit(cwd, ['merge-base', base, head]);
   const mergeBase = mb.ok ? mb.stdout.trim() : null;
   const diffArgs = mode === 'three'
-    ? ['diff', '-z', '-M', '--name-status', `${base}...${head}`, '--']
-    : ['diff', '-z', '-M', '--name-status', base, head, '--'];
+    ? ['diff', '--no-ext-diff', '--no-textconv', '-z', '-M', '--name-status', `${base}...${head}`, '--']
+    : ['diff', '--no-ext-diff', '--no-textconv', '-z', '-M', '--name-status', base, head, '--'];
   const res = await runGit(cwd, diffArgs, 15000);
   if (!res.ok) return { error: res.error };
   return { ahead, behind, mergeBase, files: parseNameStatusZ(res.stdout) };

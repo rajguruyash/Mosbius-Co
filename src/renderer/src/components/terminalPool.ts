@@ -401,7 +401,8 @@ export function acquireTerminal(ptyId: string, theme?: ThemeMap, fontSize = 14):
     // (that is what `pty:write` sees, and counting there would meter typing) and
     // not per line inside a paste. This is the only place the renderer can cause
     // an analytics event; it sends a surface name and nothing else.
-    if (submitted && !pasted) void window.cth.trackMessageSent('terminal');
+    // a line typed into the person's own shell is not a message to an agent
+    if (submitted && !pasted && !ptyId.startsWith('shell-')) void window.cth.trackMessageSent('terminal');
     entry.inputDirty = entry.lineBuf.length > 0;
     // Re-stamped on every keystroke, so the staleness clock measures time since
     // the user last touched the draft — not since they started it.
@@ -910,6 +911,7 @@ export function disposeTerminal(ptyId: string): void {
   try { entry.term.dispose(); } catch { /* noop */ }
   entry.host.remove();
   pool.delete(ptyId);
+  shellFolders.delete(ptyId);
 }
 
 // ─── v0.3.4: ⌘-click a path in terminal output ──────────────────────────────
@@ -928,13 +930,17 @@ export function disposeTerminal(ptyId: string): void {
 // find tokens on a line and how to run the three verdicts.
 const mdStatCache = new Map<string, { isFile: boolean; path: string }>();
 
+/** Where each of the person's own shells was opened, for the paths it prints. */
+const shellFolders = new Map<string, string>();
+export function setShellFolder(ptyId: string, folder: string): void { shellFolders.set(ptyId, folder); }
+
 function resolvePathCandidate(ptyId: string, raw: string): string | null {
   const p = stripPathToken(raw);
   if (!isPathToken(p)) return null;
   if (p.startsWith('~/') || p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p)) return p;
-  // relative → resolve against the owning agent's cwd. Async store import keeps
+  // relative → resolve against the folder of the person's shell, or the owning agent's cwd. Async store import keeps
   // this module usable in the node test harness (no zustand/react at load).
-  const cwd = storeApi?.getState().agents.find((a) => a.ptyId === ptyId)?.cwd ?? null;
+  const cwd = shellFolders.get(ptyId) ?? storeApi?.getState().agents.find((a) => a.ptyId === ptyId)?.cwd ?? null;
   if (!cwd) return null;
   return `${cwd}/${p.replace(/^\.\//, '')}`;
 }

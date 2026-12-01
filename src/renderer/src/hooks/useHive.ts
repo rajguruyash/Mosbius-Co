@@ -12,6 +12,7 @@ import {
   clearCommandForProvider,
   compactionCommandForProvider,
   remoteControlCommandForProvider,
+  readyForFirstTyping,
   terminalReadyToReceive
 } from '../../../shared/providerAutomation';
 import { DEFAULT_CONTEXT_TRIGGER, type ContextRule } from '../../../shared/triggers';
@@ -20,6 +21,8 @@ import { bridgeOf, providerPreset } from '../../../shared/agentProvider';
 import { isDurableRole, preferredAgentRole, roleForHiveSpawn } from '../../../shared/agentRole';
 import { inboxNudgeText } from '../../../shared/hiveNudge';
 import { resolveGodName } from '../../../shared/godIdentity';
+import { endsAgentTurn } from '../../../shared/hookEvents';
+import { typedText } from '../../../shared/typedText';
 import { acquireTerminal, resetTerminal, isTerminalAutomationSafe } from '@/components/terminalPool';
 import { canDeliverToAgent, deliverWithAcknowledgement, checkPrecondition } from './queueDelivery';
 import { OFFICE_CAST, DEFAULT_CHARACTER } from '@/scene/office/cast';
@@ -139,7 +142,8 @@ function submitToPty(
     // stray "\n" doesn't submit early (#24). Single-line text (nudges, slash
     // commands) is sent raw — some TUIs (Antigravity's agy) treat the paste
     // markers as literal input and never submit, so skipping them is more robust.
-    const payload = text.includes('\n') ? `\x1b[200~${text}\x1b[201~` : text;
+    const clean = typedText(text); // messages other agents wrote may be in it: no control keys reach the terminal
+    const payload = clean.includes('\n') ? `\x1b[200~${clean}\x1b[201~` : clean;
     // writePty NEVER rejects for a dead pty — it resolves { ok:false, error:
     // 'no pty: …' } — so an unchecked await here made every failed delivery look
     // successful (the queue-drain then destroyed the message it had already
@@ -154,6 +158,16 @@ function submitToPty(
   });
   writeChains.set(ptyId, next);
   return next;
+}
+
+/** Wait until a just-started Claude can be typed to (readyForFirstTyping); after a minute, type anyway. */
+async function waitForFirstTyping(ptyId: string, startedAt: number, sessionStarted: () => boolean): Promise<void> {
+  while (Date.now() - startedAt < 60_000) {
+    const pty = (await window.cth.listPtys()).find((entry) => entry.id === ptyId);
+    if (!pty) return; // it ended: the write reports that
+    if (readyForFirstTyping({ hasOutput: pty.hasOutput, lastOutputAt: pty.lastOutputAt, now: Date.now(), startedAt, sessionStarted: sessionStarted() })) return;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
 }
 
 /** Wrap a user message as an enrich task for the assistant. The assistant's
@@ -400,6 +414,10 @@ export function useHive(config: HarnessConfig | null): void {
       const godModel = config.godModel;
       const command = buildSpawnCommand(config, godModel, godProvider);
       const [exe, ...args] = tokenizeCommand(command.trim());
+      // heard before the spawn, so a quick start is not missed
+      let sessionStarted = false;
+      const offSessionStart = window.cth.onHiveHookEvent((e) => { if (e.agentId === GOD_ID && e.event === 'SessionStart') sessionStarted = true; });
+      const spawnedAt = Date.now();
       const res = await window.cth.spawnPty({
         id: GOD_PTY,
         cwd: config.harnessHome!,
@@ -416,8 +434,8 @@ export function useHive(config: HarnessConfig | null): void {
         resume: true,
         hive: { id: GOD_ID, name: godName, provider: godProvider, cwd: config.harnessHome!, isGod: true, role: 'orchestrator (god)' }
       });
-      if (cancelled) { godSpawning.current = false; return; }
-      if (!res.ok) { godSpawning.current = false; useStore.getState().setGodStatus('failed'); return; }
+      if (cancelled) { godSpawning.current = false; offSessionStart(); return; }
+      if (!res.ok) { godSpawning.current = false; offSessionStart(); useStore.getState().setGodStatus('failed'); return; }
       const god: Agent = {
         id: GOD_ID,
         name: godName,
@@ -451,24 +469,29 @@ export function useHive(config: HarnessConfig | null): void {
       // jam together; the boot-grace window keeps the inbox-wake/drain loops off
       // Ted until he's settled. The live-PTY branch above skips this entirely.
       const resumedGod = res.resumed === true;
-      bootGraceUntil.current[GOD_ID] = Date.now() + BOOT_GRACE_MS;
+      // the wait for him to be ready is up to a minute; nothing else may type meanwhile
+      bootGraceUntil.current[GOD_ID] = Date.now() + BOOT_GRACE_MS + 60_000;
       void (async () => {
         try {
+          // a Claude still starting up reads nothing yet: keys typed now would arrive together and merge
+          const settled = async (): Promise<void> => { if (godProvider === 'claude') await waitForFirstTyping(GOD_PTY, spawnedAt, () => sessionStarted); };
           const remoteCommand = remoteControlCommandForProvider(godProvider, godName);
           if (remoteCommand) {
             // settleMs pauses the chain ~1.5s after /remote-control before the
             // orientation prompt (fresh spawns only) is submitted next.
+            await settled();
             await submitToPty(GOD_PTY, remoteCommand, godProvider, REMOTE_CONTROL_SETTLE_MS);
           }
           if (!cancelled && !resumedGod) {
             // A type-into-tui god (Crush) can't ride its hive protocol on argv, so the
             // main process hands it back as seedPrompt — type it FIRST (identity), then
             // the orientation kick. Serialized via writeChains so they can't jam. (ondev-b)
+            await settled();
             if (res.seedPrompt) await submitToPty(GOD_PTY, res.seedPrompt, godProvider);
             await submitToPty(GOD_PTY, INITIAL_GOD_PROMPT, godProvider);
           }
         } catch { /* PTY may have died during startup */ }
-        finally { bootGraceUntil.current[GOD_ID] = 0; }
+        finally { bootGraceUntil.current[GOD_ID] = 0; offSessionStart(); }
       })();
     }, 1200);
     return () => { cancelled = true; clearTimeout(t); };
@@ -509,7 +532,8 @@ export function useHive(config: HarnessConfig | null): void {
         // inbox-wake nudge (idle-only) could never reach it — its mail would sit
         // undrained. Treat it as idle; a follow-up tool/turn re-sets working.
         if (!breakerArmed) updateAgent(e.agentId, { status: 'idle', action: 'idle', carrying: undefined });
-      } else if (e.event === 'Stop' || e.event === 'SubagentStop') {
+      } else if (endsAgentTurn(e)) {
+        // Only the agent's own Stop: a subagent finishing leaves it working.
         // A blocked Stop means the agent is being re-engaged to process its
         // inbox — it's NOT idle, so keep it working until it genuinely stops.
         if (e.blocked) {
@@ -1047,6 +1071,8 @@ export function useHive(config: HarnessConfig | null): void {
         command: rec.command,
         provider: rec.provider as Agent['provider'],
         isGod: false,
+        // its own worktree: restart, restore and "start again" go back to it
+        worktreePath: rec.worktreePath,
         recentTextTs: Date.now()
       };
       useStore.getState().addAgent(agent);

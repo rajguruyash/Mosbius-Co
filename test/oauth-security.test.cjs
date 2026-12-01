@@ -230,7 +230,7 @@ test('AGENT CONFIGURATION: with the in-app engine on, nothing about the integrat
   }
   // Nothing else is switched on any more (no default servers), so "no entry" shows up as no
   // config file at all, which is the stricter state.
-  const cfgPath = path.join(home, 'hive/agents/a1/mcp-config.json');
+  const cfgPath = hive.mcpConfigPath('a1');
   const servers = fs.existsSync(cfgPath) ? JSON.parse(fs.readFileSync(cfgPath, 'utf8')).mcpServers : {};
   assert.equal(Object.keys(servers).some((k) => /gmail/.test(k)), false, 'no bridge, no entry: nothing is wired to an agent in this phase');
 });

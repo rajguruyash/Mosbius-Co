@@ -32,7 +32,7 @@ async function hiveIn(t) {
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const hive = new HiveManager(() => home);
   await hive.ensureAgent({ id: 'a1', name: 'A', provider: 'claude', cwd: home });
-  return { home, hive, root: path.join(home, 'hive') };
+  return { home, hive, root: hive.runtimeRoot() };   // where the app keeps its scripts: outside the hive
 }
 
 test('bootstrap materializes a PATH-visible `node`', async (t) => {

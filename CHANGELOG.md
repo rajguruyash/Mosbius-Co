@@ -4,10 +4,39 @@ Changes to Mosbius & Co.
 
 ## [Unreleased]
 
-## [1.1.1] - 2026-11-24
+## [1.1.1] - 2026-11-30
+
+### Security
+
+Built and tested on macOS (Apple silicon) with Claude Code 2.1.332 and Codex 0.142.2, using stand-in models. The Windows installer has not been run on a Windows computer.
+
+- **Codex agents run inside the app's own sandbox (macOS).** macOS checks every command and file edit: they write only in the agent's folders, never git settings, git hooks or tool settings folders, with no network and no access to your credential files. If the sandbox cannot be set up, Codex is not started.
+- **Agents cannot leave their sandbox, or change the app's own files and your credentials.** Automatic mode runs only for Claude Code and Codex on macOS; everywhere else agents ask before they act.
+- **A project guard watches the folders of Claude Code and Codex agents.** New git hooks, git settings or tool settings that would run a program are set aside, and a notice lets you keep or remove them.
+- **A project's own settings can no longer run programs outside the sandbox.** Plugins, skills, commands and tool server files that would do so are not loaded, also from folders above the project.
+- **Pause, Halt and blocked tools reach subagents too.** On macOS Halt ends, and Pause freezes, every process an agent started.
+- **The app's own git runs no hooks or programs set up in a project.**
+- **Workers start only in folders you have started an agent in.** After updating, start one there once.
+
+### Fixed
+
+- **Ending an agent no longer deletes its git worktree** (Kill, Restart & Continue, a model change, a crash or Halt). You delete worktrees yourself in Command Center → Workers → Agent worktrees, and an archived agent can be started again.
+- **The orchestrator no longer loses its first instructions** when Claude Code starts slowly.
+- **Claude Code's folder trust is no longer lost** when Claude saves its settings at the same moment as the app.
+
+### Codex agents on macOS: what no longer works
+
+- `/diff`, and `!command` (typing it ends the agent); your own Codex hooks, notify program and local tool servers; making repositories (`git init`, `git clone`); changing git settings (`git remote add`, `git submodule update`, renaming a branch that has saved settings).
+
+### Known issues
+
+- An agent can leave an unfinished rebase with an `exec` line, which runs if you type `git rebase --continue`.
+- `/quit` in a Codex agent is reported as the app having stopped it.
+- New installs start agents on Claude Fable 5, which on some Claude plans needs paid usage credits. Change it under Settings → Default agent model.
 
 ### Added
 
+- **Your own terminal.** The **+** beside Terminal opens a normal shell in the agent's folder. It runs as you, outside the agent's sandbox.
 - **The Huddle shows one location at a time, and has a switch for it.** A row under the Huddle's title names the location it is showing and has a button for each location. It opens on the location the app is on, lists only that location's agents (its boss, then whoever was added there) and counts only them in its title. A location nobody was added to is dimmed as off; one with agents is on, and a request that is waiting for you puts a dot on its button, so a question asked at another location is never hidden. Press another location's button to look at its agents without moving the app; when the app moves to another location, the Huddle follows. The compact window grows by one row for it and still never scrolls. Hovering a button, or a screen reader reaching it, gives the location's name and how many are there; the wording is translated (English, Chinese, Arabic).
 - **A Releases page on the website.** `website/releases.html`, opened from "Releases" in the top bar, lists every published release, newest first (macOS and Windows for 1.1.0, then for 1.0.0), each with its date, a short description and a button to its own page on GitHub. The website build checks it: it fails if the page does not list the macOS and Windows releases of the version in `package.json` (`v1.1.0` and `v1.1.0.0` today), if a card is incomplete, or if a card links anywhere but its own release.
 - **A team test you can run, and film.** `node tools/huddle-validate.cjs --only team --real` starts the app on a throwaway profile with an orchestrator and three workers on different models, sends the brief to the orchestrator from the Huddle, and waits until the workers are done and the orchestrator has looked at their work. It checks that the orchestrator sent each worker its job through the hive, that each worker ran on the model it was given and that the work landed; it stops by itself on a time or a token limit; and it films the whole run into one video, with the camera moving in on the Huddle whenever it is used. Without `--real` it is a free practice run with the test program. `tools/team-video.cjs` and `tools/render-labels.swift` make the video. A run on 24 November 2026 used Claude Opus 5.5 for the orchestrator and Claude Sonnet 5.5, Claude Sonnet 4.6 and Claude Haiku 5.5 for the three workers, and was done in about three and a half minutes: three requests and three replies through the hive, four files made and 13 of 13 tests passing (`evidence/team-test/`).

@@ -114,6 +114,8 @@ interface AgentBreakerState {
   /** Consecutive identical tool calls (same name+input). */
   repeatKey: string | null;
   repeatCount: number;
+  /** The current run of identical calls in each thread: '' is the agent's own, the rest are its subagents'. */
+  threads: Map<string, { key: string; count: number }>;
   /** Consecutive api_error / retry events with no intervening progress. */
   errorCount: number;
   /** Δoutput-based trips are exempt until this instant (compaction in flight,
@@ -158,7 +160,7 @@ export class CircuitBreaker {
     let s = this.agents.get(agentId);
     if (!s) {
       s = {
-        level: 'healthy', reason: '', lastSample: null, repeatKey: null, repeatCount: 0,
+        level: 'healthy', reason: '', lastSample: null, repeatKey: null, repeatCount: 0, threads: new Map(),
         errorCount: 0, compactingUntil: 0, lastDistinctToolAt: 0, lastUserPromptAt: 0,
         noProgressBeats: 0
       };
@@ -182,17 +184,32 @@ export class CircuitBreaker {
   /** A tool call ran. A NEW (name+input) key counts as forward progress (resets
    *  the repeat + error counters and stamps the distinct-tool clock the
    *  no-progress arm reads); the SAME key in a row is the loop signal. */
-  recordToolUse(agentId: string, toolName: string | undefined, toolInput: unknown, now = Date.now()): void {
+  recordToolUse(agentId: string, toolName: string | undefined, toolInput: unknown, now = Date.now(), thread = ''): void {
     const s = this.get(agentId);
     const key = this.toolKey(toolName, toolInput);
-    if (key === s.repeatKey) {
-      s.repeatCount += 1;
+    const run = s.threads.get(thread);
+    if (run && key === run.key) {
+      run.count += 1;
     } else {
-      s.repeatKey = key;
-      s.repeatCount = 1;
+      s.threads.set(thread, { key, count: 1 });
       s.errorCount = 0; // a distinct tool call = progress; clear the error storm
       s.lastDistinctToolAt = now;
     }
+    this.longestRun(s);
+  }
+
+  /** A subagent finished: its run of calls no longer counts. */
+  endThread(agentId: string, thread: string | undefined): void {
+    const s = this.agents.get(agentId);
+    if (s && thread && s.threads.delete(thread)) this.longestRun(s);
+  }
+
+  /** The loop signal is the longest run of identical calls any one thread of the agent is in. */
+  private longestRun(s: AgentBreakerState): void {
+    let longest: { key: string; count: number } | null = null;
+    for (const run of s.threads.values()) if (!longest || run.count > longest.count) longest = run;
+    s.repeatKey = longest?.key ?? null;
+    s.repeatCount = longest?.count ?? 0;
   }
 
   /** An api_error / retry occurred (no forward progress). */

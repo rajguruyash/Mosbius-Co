@@ -1,3 +1,4 @@
-- **A crew for every location:** the agent row and the Huddle show the agents of the location you are in.
-- **Huddle buttons:** look at any location's agents, on or off.
-- **Follows you:** change location and the Huddle comes along.
+- **Safer agents:** tighter sandboxes, and planted git hooks are blocked or cleared (macOS).
+- **Your work is kept:** ending an agent no longer deletes its worktree.
+- **Your own terminal:** the new + beside Terminal.
+- **A crew for every location,** in the agent row and the Huddle.

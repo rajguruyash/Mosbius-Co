@@ -1,21 +1,21 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { PixelButton } from './PixelButton';
+import { AgentWorktrees } from './AgentWorktrees';
 import { useStore } from '@/store/store';
 
 /**
  * WORKERS — live god-triggered ephemeral Slack workers (the Phase-1 spawn loop):
- * fresh isolated worktree → does a job → replies in-thread → safe teardown. This
- * tab reads main's `liveWorkers` map (via workers:list) so a human can SEE what's
- * running and stop one by hand; it also surfaces worktrees PRESERVED at teardown
- * (held until their work integrates, then auto-GC'd) so nothing silently piles up.
+ * fresh isolated worktree → does a job → replies in-thread → stops. This tab reads
+ * main's `liveWorkers` map (via workers:list) so a human can SEE what's running and
+ * stop one by hand; below it, every agent worktree the app keeps (AgentWorktrees),
+ * where the person deletes the ones they are done with.
  */
 
 // Types flow from main's `workers:list` handler via the typed `window.cth` global
 // (declared in preload/index.d.ts) — derived here so there's no cross-package import.
 type WorkersData = Awaited<ReturnType<typeof window.cth.listWorkers>>;
 type WorkerSnapshot = WorkersData['live'][number];
-type PreservedWorktreeSnapshot = WorkersData['preserved'][number];
 
 const POLL_MS = 2000;
 
@@ -88,7 +88,6 @@ export function WorkersTab() {
   }, [refresh]);
 
   const live = data?.live ?? [];
-  const preserved = data?.preserved ?? [];
   const max = data?.maxWorkers ?? 4;
 
   return (
@@ -150,28 +149,7 @@ export function WorkersTab() {
         )}
       </div>
 
-      {preserved.length > 0 && (
-        <div>
-          <span style={sectionHead}>{t('workersTab.preserved', { count: preserved.length })}</span>
-          <p style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 11, color: 'var(--cth-ink-700)', margin: '2px 0 8px' }}>
-            {t('workersTab.preservedIntro')}
-          </p>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {preserved.map((p) => (
-              <div key={p.wtPath} style={card}>
-                <div style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 12, fontWeight: 600, color: 'var(--cth-ink-900)' }}>
-                  {p.workerId}
-                </div>
-                <div style={metaRow}>
-                  <span style={{ wordBreak: 'break-all' }}>{p.wtPath}</span>
-                  <span>{t('workersTab.base', { branch: p.baseBranch })}</span>
-                  <span>{t('workersTab.keptAgo', { age: relAge(Math.max(0, Date.now() - p.preservedAt)) })}</span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
+      <AgentWorktrees />
     </div>
   );
 }

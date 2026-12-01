@@ -60,9 +60,9 @@ const WIRE = (id, token) => ({ mcpDefaults: { [id]: { enabled: true } }, mcpBrok
 test('a Gemini agent gets the broker route in the settings of its own Gemini home, naming a variable, and the capability only in that variable', async (t) => {
   const home = tmpHome(t);
   const token = cap();
-  const { inj, agentHome, settingsFile } = await spawnGemini(home, WIRE('notion', token));
+  const { hive, inj, agentHome, settingsFile } = await spawnGemini(home, WIRE('notion', token));
   const variable = codexCapabilityVariable('notion');
-  assert.ok(agentHome && agentHome.startsWith(path.join(home, 'hive', 'agents', 'g1')), 'the home is inside the agent\'s own folder');
+  assert.ok(agentHome && agentHome.startsWith(hive.agentRuntimeDir('g1') + path.sep), 'the home is inside the agent\'s own folder, outside the hive');
   const settings = readJson(settingsFile);
   assert.deepEqual(settings.mcpServers, { 'mosbius-notion': { httpUrl: URL_OF('notion'), headers: { Authorization: `Bearer $${variable}` } } });
   assert.equal(inj.env[variable], token, 'the variable holds the capability and nothing else');
@@ -80,10 +80,10 @@ test('a Gemini agent gets the broker route in the settings of its own Gemini hom
 
 test('the system settings layer is never used: the real CLI refuses a file it does not find root-owned', async (t) => {
   const home = tmpHome(t);
-  const { inj } = await spawnGemini(home, WIRE('notion', cap()));
+  const { hive, inj } = await spawnGemini(home, WIRE('notion', cap()));
   assert.equal('GEMINI_CLI_SYSTEM_SETTINGS_PATH' in inj.env, false);
   assert.equal('GEMINI_CLI_SYSTEM_DEFAULTS_PATH' in inj.env, false);
-  assert.equal(fs.existsSync(path.join(home, 'hive', 'agents', 'g1', '.gemini-hive', 'system-settings.json')), false, 'and no such file is written');
+  assert.equal(fs.existsSync(path.join(hive.agentRuntimeDir('g1'), '.gemini-hive', 'system-settings.json')), false, 'and no such file is written');
 });
 
 test('folder trust stays the person\'s decision, shared by every agent through their own file', async (t) => {

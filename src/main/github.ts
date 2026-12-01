@@ -1,4 +1,12 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { onPath, toolEnvironment } from './security/safeGit';
+
+/** Run the installed `gh` in a repository: the program comes from an absolute PATH entry, never from the repository,
+ *  and the git it calls gets the app's switches (security/safeGit.ts). */
+function gh(args: string[], cwd: string): ChildProcessWithoutNullStreams {
+  const env = toolEnvironment();
+  return spawn(onPath('gh', env.PATH ?? '') ?? 'gh', args, { cwd, env });
+}
 
 /** A GitHub issue, normalized for the renderer (labels/assignees flattened to names). */
 export interface GHIssue {
@@ -30,11 +38,7 @@ interface RawGHIssue {
  */
 export function listIssues(cwd: string): Promise<{ ok: boolean; issues?: GHIssue[]; error?: string }> {
   return new Promise((resolve) => {
-    const proc = spawn(
-      'gh',
-      ['issue', 'list', '--json', 'number,title,body,assignees,labels,url,state', '--limit', '30'],
-      { cwd }
-    );
+    const proc = gh(['issue', 'list', '--json', 'number,title,body,assignees,labels,url,state', '--limit', '30'], cwd);
     let stdout = '';
     let stderr = '';
     proc.stdout.on('data', (d) => { stdout += d.toString(); });
@@ -90,11 +94,7 @@ interface RawCIRun {
  */
 export function listCIRuns(cwd: string): Promise<{ ok: boolean; runs?: CIRun[]; error?: string }> {
   return new Promise((resolve) => {
-    const proc = spawn(
-      'gh',
-      ['run', 'list', '--limit', '5', '--json', 'name,status,conclusion,url,databaseId'],
-      { cwd }
-    );
+    const proc = gh(['run', 'list', '--limit', '5', '--json', 'name,status,conclusion,url,databaseId'], cwd);
     let stdout = '';
     let stderr = '';
     proc.stdout.on('data', (d) => { stdout += d.toString(); });

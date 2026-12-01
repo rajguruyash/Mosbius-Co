@@ -90,7 +90,7 @@ test('every non-hive-aware inbox provider declares exactly one bootstrap deliver
   }
 });
 
-test('provider commands use matching models and equivalent bypass modes', () => {
+test('provider commands use matching models; auto mode flags only where it is verified', () => {
   assert.equal(
     buildSpawnCommand(autoConfig, 'claude-sonnet-5', 'claude'),
     'claude --model claude-sonnet-5 --permission-mode bypassPermissions'
@@ -99,18 +99,25 @@ test('provider commands use matching models and equivalent bypass modes', () => 
     buildSpawnCommand(autoConfig, 'gpt-5.6-sol', 'codex'),
     'codex --model gpt-5.6-sol -a never -s workspace-write'
   );
+  // Not verified: no auto flag, so these ask first.
+  assert.equal(buildSpawnCommand(autoConfig, 'grok-4.5', 'grok'), 'grok --model grok-4.5');
+  assert.equal(buildSpawnCommand(autoConfig, 'kimi-code/k3', 'kimi'), 'kimi --model kimi-code/k3');
+  assert.equal(buildSpawnCommand(autoConfig, 'pro', 'gemini'), 'gemini --model pro');
+  for (const platform of ['win32', 'linux']) {
+    assert.equal(buildSpawnCommand(autoConfig, 'claude-sonnet-5', 'claude', platform), 'claude --model claude-sonnet-5');
+    assert.equal(buildSpawnCommand(autoConfig, 'gpt-5.6-sol', 'codex', platform), 'codex --model gpt-5.6-sol');
+  }
+});
+
+// With Codex as the default command, the Claude orchestrator was started as `codex` with Claude's options and exited.
+test('Claude keeps a custom default command, never another engine\'s program', () => {
   assert.equal(
-    buildSpawnCommand(autoConfig, 'grok-4.5', 'grok'),
-    'grok --model grok-4.5 --permission-mode bypassPermissions'
+    buildSpawnCommand({ defaultCommand: 'codex', autoMode: true }, 'claude-sonnet-5', 'claude'),
+    'claude --model claude-sonnet-5 --permission-mode bypassPermissions'
   );
-  assert.equal(
-    buildSpawnCommand(autoConfig, 'kimi-code/k3', 'kimi'),
-    'kimi --model kimi-code/k3 --auto'
-  );
-  assert.equal(
-    buildSpawnCommand(autoConfig, 'pro', 'gemini'),
-    'gemini --model pro --approval-mode=yolo'
-  );
+  assert.equal(buildSpawnCommand({ defaultCommand: '/opt/homebrew/bin/gemini', autoMode: false }, undefined, 'claude'), 'claude');
+  assert.equal(buildSpawnCommand({ defaultCommand: '/opt/tools/claude-wrapper', autoMode: false }, undefined, 'claude'), '/opt/tools/claude-wrapper');
+  assert.equal(buildSpawnCommand({ defaultCommand: '/usr/local/bin/claude', autoMode: false }, undefined, 'claude'), '/usr/local/bin/claude');
 });
 
 test('model picker options stay provider-specific', () => {

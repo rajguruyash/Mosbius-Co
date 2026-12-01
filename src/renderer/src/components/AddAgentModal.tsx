@@ -11,6 +11,7 @@ import { type AccentColorName } from '@/design/tokens';
 import type { HireManifest } from '@shared/hire';
 import { hireQueueProgress } from '@shared/hireQueue';
 import { MCP_CATALOG } from '@shared/mcpCatalog';
+import { autoModeSupported } from '@shared/agentPosture';
 import {
   OSS_LOCAL_PICKS,
   OSS_PROVIDER_PICKS,
@@ -995,7 +996,7 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
                       </div>
                     )}
 
-                    <Row label={config.autoMode && preset.autoFlag ? tr('addAgent.commandAuto') : tr('addAgent.command')}>
+                    <Row label={config.autoMode && preset.autoFlag && autoModeSupported(provider, window.cth.platform) ? tr('addAgent.commandAuto') : tr('addAgent.command')}>
                       <input
                         value={command}
                         onChange={(e) => setCommand(e.target.value)}

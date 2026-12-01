@@ -31,6 +31,8 @@ interface HookPayload {
   ping?: string;
   hook_event_name?: string;
   agent_id?: string | null;
+  /** Set by the hook script when the event comes from one of the agent's own subagents: the CLI's id for it. */
+  subagent_id?: string;
   session_id?: string;
   transcript_path?: string;
   /** Status-line payloads only: the session's live context accounting. */
@@ -99,6 +101,14 @@ const sameMark = (a: FileMark | null, b: FileMark | null): boolean =>
  *  run), a stranger (another live instance — never touched), or us. */
 type PathOwner = 'nobody' | 'other' | 'self';
 
+/** Hook events after which a tool may have changed files: the app looks before the CLI goes on. */
+const TOOL_BOUNDARIES = new Set(['PostToolUse', 'Stop', 'SubagentStop']);
+/** The longest an answer waits for that look: the hook script gives up after five seconds. */
+const BOUNDARY_WAIT_MS = 4_000;
+
+/** What a subagent does for itself and the agent does not: these never change the agent's own state. */
+const SUBAGENT_TURN_EVENTS = new Set(['SessionStart', 'SessionEnd', 'UserPromptSubmit', 'Stop', 'StopFailure', 'Notification', 'PreCompact', 'PostCompact']);
+
 export class HookServer {
   private server: Server | null = null;
   /** This process's identity, echoed back by the ownership ping so a probe can
@@ -158,6 +168,13 @@ export class HookServer {
      *  agent is parked on a permission/HITL prompt so it never types into it. */
     private onEvent?: (agentId: string | undefined, event: string, message: string | undefined) => void
   ) {}
+
+  /** Work to finish before the CLI hears that a tool call or turn has ended; nothing for agents it does not concern. */
+  private toolBoundary: ((agentId: string) => Promise<unknown> | undefined) | null = null;
+
+  setToolBoundary(fn: ((agentId: string) => Promise<unknown> | undefined) | null): void {
+    this.toolBoundary = fn;
+  }
 
   /** Install (or clear) the lifecycle observer. */
   setObserver(fn: ((agentId: string | undefined, h: HookObservation) => void) | null): void {
@@ -289,6 +306,7 @@ export class HookServer {
    *  handle(). */
   private serve(conn: Socket): void {
     let pending = Buffer.alloc(0);
+    let answering = false;
     const rejectOversizedFrame = (bytes: number): void => {
       this.hive.appendLog({
         kind: 'hook-frame-rejected',
@@ -299,6 +317,7 @@ export class HookServer {
       conn.destroy();
     };
     conn.on('data', (chunk) => {
+      if (answering) return;
       pending = Buffer.concat([pending, chunk]);
       const nl = pending.indexOf(0x0a);
       if (nl === -1) {
@@ -316,11 +335,36 @@ export class HookServer {
       let payload: HookPayload = {};
       try { payload = JSON.parse(frame); } catch { /* ignore */ }
       if (typeof payload.ping === 'string') { conn.end(JSON.stringify({ pong: payload.ping, instance: this.instanceId })); return; }
-      let res: unknown = {};
-      try { res = this.handle(payload); } catch { res = {}; }
-      conn.end(JSON.stringify(res ?? {}));
+      answering = true;
+      this.respond(payload, (res) => { conn.end(JSON.stringify(res ?? {})); });
     });
     conn.on('error', () => { /* shim hung up — ignore */ });
+  }
+
+  /** A hook that arrives by another route (a sandboxed Codex agent's, over its private socket): the same handling. */
+  answer(payload: HookPayload): Promise<unknown> {
+    return new Promise((resolve) => this.respond(payload, resolve));
+  }
+
+  /** Handle one hook and give its answer, after any check that must finish at this boundary. */
+  private respond(payload: HookPayload, done: (res: unknown) => void): void {
+    let res: unknown = {};
+    try { res = this.handle(payload); }
+    catch (e) {
+      console.error('[hive] hook handling failed:', e);
+      // fail closed: a tool call the app could not check does not run
+      res = payload.hook_event_name === 'PreToolUse' ? this.refusal('Mosbius & Co could not check this tool call, so it was not allowed to run.') : {};
+    }
+    const wait = this.boundaryWork(payload);
+    if (!wait) { done(res ?? {}); return; }
+    const limit = new Promise<void>((resolve) => { setTimeout(resolve, BOUNDARY_WAIT_MS).unref(); });
+    void Promise.race([wait, limit]).then(() => done(res ?? {}), () => done(res ?? {}));
+  }
+
+  private boundaryWork(p: HookPayload): Promise<unknown> | undefined {
+    if (!this.toolBoundary || typeof p.agent_id !== 'string' || !TOOL_BOUNDARIES.has(p.hook_event_name ?? '')) return undefined;
+    try { return this.toolBoundary(p.agent_id); }
+    catch (e) { console.error('[hive] the check after a tool call failed:', e); return undefined; }
   }
 
   /** Connect to the path and ask who is there. */
@@ -395,13 +439,17 @@ export class HookServer {
   private handle(p: HookPayload): unknown {
     const agentId = p.agent_id ?? undefined;
     const event = p.hook_event_name ?? 'Unknown';
-    this.onEvent?.(agentId, event, p.message);
-    if (agentId && typeof p.transcript_path === 'string' && p.transcript_path) {
+    // An event from one of the agent's own subagents, at any depth. The operator's controls apply to it exactly as to
+    // the agent. Its turn boundaries are its own: they never change the agent's session, notes, status or notices.
+    const subagent = typeof p.subagent_id === 'string' && p.subagent_id ? p.subagent_id : undefined;
+    const quiet = subagent !== undefined && SUBAGENT_TURN_EVENTS.has(event);
+    if (!quiet) this.onEvent?.(agentId, event, p.message);
+    if (agentId && !subagent && typeof p.transcript_path === 'string' && p.transcript_path) {
       this.transcriptPaths.set(agentId, p.transcript_path);
     }
     // The lifecycle observer sees every real hook (not the status line or cost samples, which are telemetry), before
     // any early return below: a halted or denied agent is still an agent whose state the person wants to know.
-    if (this.observer && agentId && event !== 'Status' && event !== 'CostSample') {
+    if (this.observer && agentId && !quiet && event !== 'Status' && event !== 'CostSample') {
       try {
         this.observer(agentId, {
           event, tool: p.tool_name, toolUseId: typeof p.tool_use_id === 'string' && p.tool_use_id ? p.tool_use_id.slice(0, 120) : undefined, toolInput: p.tool_input, message: p.message, notificationType: p.notification_type,
@@ -440,17 +488,20 @@ export class HookServer {
       return {};
     }
 
-    // 7C.3 — a graceful operator HALT overrides everything (incl. the inbox
-    // drain below): stop the agent CLEANLY at this hook boundary rather than
-    // killing the PTY. session_id is in the payload for a later --resume.
+    // 7C.3 — an operator HALT overrides everything (incl. the inbox drain below). The app also ends the agent's
+    // processes (see security/agentProcesses.ts); this refuses whatever still reaches a hook. session_id is in the
+    // payload for a later --resume.
     if (agentId && this.control?.shouldHalt(agentId)) {
       this.emit(agentId, event, p);
-      return { continue: false, stopReason: 'Halted by the operator from the floor.' };
+      return this.haltAnswer(agentId, event);
     }
 
+    // A subagent starting, prompting, compacting or finishing is not the agent doing so.
+    if (quiet) return {};
+
     // Capture the Claude Code session id for idempotent --resume + cost dedup
-    // (Lane A #6.6a). Cheap: recordSession writes only when it changes.
-    if (agentId && p.session_id) this.hive.recordSession(agentId, p.session_id);
+    // (Lane A #6.6a). Cheap: recordSession writes only when it changes. A subagent's session id is not the agent's.
+    if (agentId && !subagent && p.session_id) this.hive.recordSession(agentId, p.session_id);
 
     // CostSample — synthesized by the proxy-bridge sidecar (qwen) on every
     // response with usage. Persist it to the SAME cost ledger as Claude's OTel
@@ -486,8 +537,10 @@ export class HookServer {
 
     // Feed the breaker its hook-derived loop signal: a tool that actually ran.
     // A repeated identical (name+input) PostToolUse is the runaway-loop tell.
+    // Each thread (the agent, each subagent) is counted by itself: parallel helpers doing the same thing once are not
+    // a loop, and any one of them repeating itself is the agent's loop.
     if (event === 'PostToolUse' && agentId) {
-      this.breaker?.recordToolUse(agentId, p.tool_name, p.tool_input);
+      this.breaker?.recordToolUse(agentId, p.tool_name, p.tool_input, undefined, subagent);
     }
 
     // A human just spoke to this agent (issue #376): stamp the third progress
@@ -507,6 +560,13 @@ export class HookServer {
     if (event === 'PreCompact' && agentId) this.breaker?.recordCompactStart(agentId);
     if ((event === 'PostCompact' || event === 'SessionStart') && agentId) {
       this.breaker?.recordCompactEnd(agentId);
+    }
+
+    // A helper finishing, at any depth, is not the agent finishing: no notice, and the agent is not idle.
+    if (event === 'SubagentStop' && agentId && subagent) {
+      this.breaker?.endThread(agentId, subagent);
+      this.emit(agentId, event, p);
+      return {};
     }
 
     if ((event === 'Stop' || event === 'SubagentStop') && agentId) {
@@ -540,12 +600,23 @@ export class HookServer {
       }
     }
 
+    // The file policy: the CLI runs its file tools outside the shell sandbox, so the app checks each call against the
+    // same writable folders, protected paths and credential files (security/filePolicy.ts).
+    if (event === 'PreToolUse' && agentId) {
+      const why = this.hive.fileRefusal(agentId, p.tool_name ?? '', p.tool_input, p.cwd);
+      if (why) {
+        this.emitControl(agentId, p.tool_name, why);
+        this.emit(agentId, event, p, true);
+        return this.refusal(`Mosbius & Co did not allow this: ${why}.`);
+      }
+    }
+
     // 7C.2 — mid-run steering: inject queued operator guidance as context on the
     // next eligible hook (no fragile typing into the TUI). Delivered once.
     // Merged with the roster line below so the two injections never displace each
     // other (only ONE additionalContext can be returned per hook).
     let steer: string | null = null;
-    if ((event === 'UserPromptSubmit' || event === 'PostToolUse') && agentId && this.control) {
+    if ((event === 'UserPromptSubmit' || event === 'PostToolUse') && agentId && !subagent && this.control) {
       steer = this.control.takeSteer(agentId) ?? null;
     }
 
@@ -571,7 +642,7 @@ export class HookServer {
     // one of the largest elements in a long transcript. Kept out of
     // --append-system-prompt (volatile-free cache invariant); lives on the live
     // hook channel instead.
-    const wantsGoal = (event === 'SessionStart' || event === 'UserPromptSubmit') && !!agentId;
+    const wantsGoal = (event === 'SessionStart' || event === 'UserPromptSubmit') && !!agentId && !subagent;
     const goalRaw = wantsGoal ? (this.getStandingGoal?.(agentId) ?? null) : null;
     let goal: string | null = null;
     if (wantsGoal) {
@@ -606,7 +677,7 @@ export class HookServer {
     // request, which surfaces natively in the agent's own Claude Code session
     // (approvable remotely via /remote-control).
     if (
-      event === 'Notification' &&
+      event === 'Notification' && !subagent &&
       (p.notification_type === 'idle' ||
         (p.message ?? '').toLowerCase().includes('waiting for your input'))
     ) {
@@ -616,6 +687,22 @@ export class HookServer {
     // Forward everything else to the renderer so avatars reflect real activity.
     this.emit(agentId, event, p);
     return {};
+  }
+
+  /**
+   * What a halted agent's hook is told. A tool check is refused in the form each CLI honours: Claude Code is also told
+   * to stop; Codex ignores a whole tool-check answer that carries continue:false (so the call would run), and gets the
+   * refusal alone, which is also the safe answer for a CLI the app cannot identify.
+   */
+  private haltAnswer(agentId: string, event: string): unknown {
+    const reason = 'Halted by the operator from the floor.';
+    if (event !== 'PreToolUse') return { continue: false, stopReason: reason };
+    const refusal = this.refusal(reason);
+    return this.hive.providerOf(agentId) === 'claude' ? { continue: false, stopReason: reason, ...refusal } : refusal;
+  }
+
+  private refusal(reason: string): { hookSpecificOutput: { hookEventName: 'PreToolUse'; permissionDecision: 'deny'; permissionDecisionReason: string } } {
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
   }
 
   /** Fire a native desktop notification — gated on the user's `notifications`
@@ -646,7 +733,8 @@ export class HookServer {
       notificationType: p.notification_type,
       source: p.source,
       message: p.message,
-      blocked
+      blocked,
+      ...(typeof p.subagent_id === 'string' && p.subagent_id ? { subagent: true } : {})
     };
     if (!validateHookEvent(payload)) {
       console.warn('[hive] rejected invalid hook event:', event);

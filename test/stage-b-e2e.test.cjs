@@ -96,7 +96,7 @@ async function app(t, { grants = {}, consent = ['notion', 'time', 'filesystem'],
       mcpDefaults: cfg.mcpDefaults,
       mcpBroker: (id) => (ids.includes(id) ? { url: `http://127.0.0.1:${port}/m/${id}`, authorization: `Bearer ${token}` } : undefined)
     });
-    const configPath = path.join(dir, 'hive', 'agents', agentId, 'mcp-config.json');
+    const configPath = hive.mcpConfigPath(agentId);
     const config = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf8') : '';
     const post = (id, body, extra = {}) => call(port, { method: 'POST', path: `/m/${id}`, headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...bearer(token), ...(extra.headers ?? {}) }, body, host: undefined });
     const open = async (id) => { const r = await post(id, INIT); await post(id, NOTE); return r; };

@@ -24,6 +24,7 @@ require.cache[electron] = {
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { autoModeFlagForProvider } = loadTs('src/shared/agentProvider.ts');
+const { temporaryFolders } = loadTs('src/main/security/filePolicy.ts');
 
 function tmpHome() { return fs.mkdtempSync(path.join(os.tmpdir(), 'md-sandbox-')); }
 
@@ -48,7 +49,8 @@ test('a Claude agent gets a native sandbox that still allows its agent dir and t
   const hiveRoot = path.join(home, 'hive');
   assert.equal(settings.sandbox.enabled, true);
   assert.notEqual(settings.sandbox.failIfUnavailable, true, 'Windows must still spawn');
-  assert.deepEqual(settings.sandbox.filesystem.allowWrite, [agentDir, hiveRoot, palace]);
+  // the temporary folders too: the sandbox can no longer be skipped, so tools that need them work inside it
+  assert.deepEqual(settings.sandbox.filesystem.allowWrite, [...new Set([agentDir, hiveRoot, palace, ...temporaryFolders()])]);
   // Both layers, or the agent deadlocks: Edit/Write allowed but `mv … .done/` denied.
   assert.deepEqual(settings.permissions.additionalDirectories, settings.sandbox.filesystem.allowWrite);
   // No bypass of the sandbox anywhere in the injected args.

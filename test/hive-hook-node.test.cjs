@@ -50,8 +50,11 @@ function isolatedHomes(t, prefix, root) {
   return { home, harness };
 }
 
+// the app's scripts and each agent's settings are in its runtime folder, outside the hive agents write to
+const runtimeIn = (home) => new HiveManager(() => home).runtimeRoot();
+const settingsIn = (home, id) => path.join(new HiveManager(() => home).agentRuntimeDir(id), 'settings.json');
 const launcherIn = (home) =>
-  path.join(home, 'hive', 'bin', POSIX ? 'hive-node' : 'hive-node.cmd');
+  path.join(runtimeIn(home), 'bin', POSIX ? 'hive-node' : 'hive-node.cmd');
 
 /** Every file under `dir`. */
 function walk(dir, out = []) {
@@ -126,7 +129,7 @@ test('the claude hook + statusLine commands run through the launcher', async (t)
   await hive.ensureAgent({ id: 'a1', name: 'A', provider: 'claude', cwd: home });
 
   const launcher = launcherIn(home);
-  const settings = JSON.parse(fs.readFileSync(path.join(home, 'hive/agents/a1/settings.json'), 'utf8'));
+  const settings = JSON.parse(fs.readFileSync(settingsIn(home, 'a1'), 'utf8'));
   const commands = [
     ...Object.values(settings.hooks).flatMap((matchers) => matchers.flatMap((m) => m.hooks.map((h) => h.command))),
     settings.statusLine.command
@@ -190,8 +193,8 @@ test('Codex hook commands survive a hive path containing spaces', { skip: !POSIX
 
   assert.equal(commands.length, 8, 'every Codex lifecycle hook must be generated');
   const launcher = launcherIn(harness);
-  const shim = path.join(harness, 'hive', 'bin', 'cth-hook.cjs');
-  const sock = path.join(harness, 'hive', 'hooks.sock');
+  const shim = path.join(runtimeIn(harness), 'bin', 'cth-hook.cjs');
+  const sock = hive.sockPath();
   const env = { PATH: STRIPPED_PATH, HIVE_SOCK: sock, AGENT_ID: 'a1', HOME: home };
 
   const before = await run(`${launcher} ${shim}`, env);
@@ -328,12 +331,14 @@ test('bootstrap exposes archived Codex agents without respawning them', (t) => {
 
   new HiveManager(() => harness).ensureHive();
 
-  assert.equal(fs.lstatSync(sessions).isSymbolicLink(), true,
+  // the start also moves the agent's Codex home out of the hive; its sessions go with it
+  const moved = path.join(new HiveManager(() => harness).codexHomeOf('a1'), 'sessions');
+  assert.equal(fs.lstatSync(moved).isSymbolicLink(), true,
     'an archived agent is never respawned, so bootstrap must expose its rollouts');
-  assert.equal(fs.realpathSync(sessions).startsWith(
+  assert.equal(fs.realpathSync(moved).startsWith(
     path.join(fs.realpathSync(home), '.codex', 'sessions', 'munder-difflin') + path.sep
   ), true);
-  assert.equal(fs.readFileSync(path.join(sessions, 'rollout-old.jsonl'), 'utf8'), 'old\n');
+  assert.equal(fs.readFileSync(path.join(moved, 'rollout-old.jsonl'), 'utf8'), 'old\n');
 });
 
 test('a missing exposed directory is repaired on the next spawn', (t) => {
@@ -407,7 +412,7 @@ test('Gemini gets isolated lifecycle settings and an interactive protocol seed',
   assert.equal('GEMINI_CLI_SYSTEM_SETTINGS_PATH' in injection.env, false);
   const geminiHome = injection.env.GEMINI_CLI_HOME;
   assert.equal(typeof geminiHome, 'string');
-  assert.ok(geminiHome.startsWith(path.join(home, 'hive', 'agents', 'gemini-1')));
+  assert.ok(geminiHome.startsWith(hive.agentRuntimeDir('gemini-1') + path.sep));
   assert.equal(injection.env.GEMINI_CLI_TRUSTED_FOLDERS_PATH, path.join(userHome, '.gemini', 'trustedFolders.json'));
   const settingsPath = path.join(geminiHome, '.gemini', 'settings.json');
   const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
@@ -428,7 +433,7 @@ test('a hook fires with NO node on PATH, and its payload reaches HIVE_SOCK', { s
   const hive = new HiveManager(() => home);
   await hive.ensureAgent({ id: 'a1', name: 'A', provider: 'claude', cwd: home });
 
-  const sock = path.join(home, 'hive', 'hooks.sock');
+  const sock = hive.sockPath();
   try { fs.unlinkSync(sock); } catch { /* not there */ }
 
   const received = [];
@@ -446,7 +451,7 @@ test('a hook fires with NO node on PATH, and its payload reaches HIVE_SOCK', { s
   t.after(() => server.close());
 
   const env = { PATH: STRIPPED_PATH, HIVE_SOCK: sock, AGENT_ID: 'a1', HOME: home };
-  const shim = path.join(home, 'hive/bin/cth-hook.cjs');
+  const shim = path.join(runtimeIn(home), 'bin', 'cth-hook.cjs');
 
   // Control: the command shape used before the fix. Only meaningful if node is
   // genuinely absent from the stripped PATH (it is on a dev machine using nvm,
@@ -460,7 +465,7 @@ test('a hook fires with NO node on PATH, and its payload reaches HIVE_SOCK', { s
   // NOTE: async spawn, not spawnSync — the shim connects back to a socket THIS
   // process is serving, so a sync call would block our own event loop and
   // deadlock the handshake.
-  const settings = JSON.parse(fs.readFileSync(path.join(home, 'hive/agents/a1/settings.json'), 'utf8'));
+  const settings = JSON.parse(fs.readFileSync(settingsIn(home, 'a1'), 'utf8'));
   const after = await run(settings.hooks.Stop[0].hooks[0].command, env);
   assert.equal(after.code, 0, `hook failed under a stripped PATH: ${after.stderr}`);
 

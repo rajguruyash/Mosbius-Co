@@ -16,8 +16,9 @@
   // Matches the hero's view of the same elevation: the apartment, the pub
   // under it and the stoop, all in one frame.
   const CROP_Y = 18;
-  const STREET_H = 284;
+  const STREET_H = 334;                 // to the bottom of the picture: the road and the whole cab are in shot
   const STREET_FEET = 264 - CROP_Y;
+  const CAB_Y = 258;                    // the cab's top edge in frame pixels; it is 62 tall and sits on the road
 
   const REELS = [
     {
@@ -228,7 +229,7 @@
         ctx.fillRect(0, 0, W * s, sc.world.h * s);
       }
 
-      if (cabOn) M.cab(ctx, cabImg, cabX, STREET_FEET + 26, s, false);
+      if (cabOn) M.cab(ctx, cabImg, cabX, CAB_Y, s, false);
 
       const room = rooms[reel.room];
       if (room) {

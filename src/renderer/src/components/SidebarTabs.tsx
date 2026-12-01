@@ -1,3 +1,4 @@
+import { Fragment, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { type SidebarTab } from '@/store/store';
 import { type AccentColorName } from '@/design/tokens';
@@ -16,9 +17,11 @@ export interface SidebarTabsProps {
   current: SidebarTab;
   accent: AccentColorName;
   onChange: (tab: SidebarTab) => void;
+  /** Shown right after the Terminal tab (the "+" that opens the person's own shell). */
+  afterTerminal?: ReactNode;
 }
 
-export function SidebarTabs({ current, accent, onChange }: SidebarTabsProps) {
+export function SidebarTabs({ current, accent, onChange, afterTerminal }: SidebarTabsProps) {
   const { t } = useTranslation();
   return (
     <div style={{
@@ -31,8 +34,8 @@ export function SidebarTabs({ current, accent, onChange }: SidebarTabsProps) {
       {TABS.map(tab => {
         const active = current === tab.key;
         return (
+          <Fragment key={tab.key}>
           <button
-            key={tab.key}
             onClick={() => onChange(tab.key)}
             style={{
               flex: 1,
@@ -56,6 +59,8 @@ export function SidebarTabs({ current, accent, onChange }: SidebarTabsProps) {
           >
             <Icon name={tab.icon} /> {t(tab.labelKey).toUpperCase()}
           </button>
+          {tab.key === 'terminal' && afterTerminal}
+          </Fragment>
         );
       })}
     </div>

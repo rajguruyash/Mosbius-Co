@@ -57,6 +57,102 @@ export interface RestoreTeamState {
   restoreTeam: () => Promise<void>;
 }
 
+type Respawn = { agent: Agent } | { failure: string } | { alreadyLive: true };
+
+/** Start one agent again from its saved record: in its own worktree when it still has one, continuing its
+ *  conversation. Used by "restore team" and by "start again" on an archived agent. */
+export async function respawnAgent(a: Agent, config?: HarnessConfig | null): Promise<Respawn> {
+  try {
+    const provider = inferAgentProvider(a.command, a.provider);
+    const command = (a.command ?? '').trim() || (config ? buildSpawnCommand(config, a.model, provider) : '');
+    if (!command || !a.cwd) {
+      // No spawn recipe (an old entry persisted before `command`, with no
+      // config to rebuild one). Keep it and SAY why rather than silently
+      // dropping it — silent removal read as "nothing happened".
+      return { failure: 'no saved command' };
+    }
+    const [exe, ...args] = tokenizeCommand(command);
+    const ptyId = a.ptyId ?? `pty-${a.id}`;
+    // An isolated agent's worktree stays on disk whatever ended its terminal. So
+    // re-enter that exact worktree as the cwd rather than re-isolating — a new
+    // worktree would leave its uncommitted work behind. cwd = the worktree means
+    // resume + seedSessionTranscript land in the CORRECT checkout.
+    // But the user may have deleted the worktree since — gitIsRepo (git
+    // rev-parse) returns false for a missing/invalid dir, so fall back to the
+    // base repo cwd rather than spawning into a dead path.
+    let cwd = a.cwd;
+    let worktreeGone = false;
+    if (a.worktreePath) {
+      if (await window.cth.gitIsRepo(a.worktreePath)) {
+        cwd = a.worktreePath;
+      } else {
+        worktreeGone = true;
+        console.warn(`[restore] worktree gone for ${a.id} (${a.worktreePath}); falling back to base repo ${a.cwd}`);
+      }
+    }
+    const res = await window.cth.spawnPty({
+      id: ptyId,
+      cwd,
+      command: exe,
+      provider,
+      args,
+      cols: 100,
+      rows: 30,
+      // Worktree (if any) already exists on disk — cd into it, don't create a
+      // new one.
+      isolate: false,
+      // Continue the agent's prior CLI session if one was recorded — the
+      // main process picks the provider's resume flag (Claude --resume,
+      // agy --conversation) and for Claude reattaches the transcript. The
+      // agent id is preserved, so its registry entry, memory.md and inbox
+      // reattach by id. No-op without a recorded session.
+      resume: true,
+      hive: { id: a.id, name: a.name, provider, cwd, role: roleForHiveSpawn(a) }
+    });
+    if (!res.ok) {
+      if ((res.error ?? '').includes('already exists')) return { alreadyLive: true };
+      console.error('[restore] spawn failed for', a.id, res.error);
+      return { failure: res.error ?? 'spawn failed' };
+    }
+    return {
+      agent: {
+        ...a,
+        provider,
+        ptyId,
+        archived: false,
+        status: 'idle',
+        // Surface the worktree fallback on the floor card; otherwise normal.
+        action: worktreeGone ? 'worktree gone — using base repo' : 'starting up',
+        // The worktree is no longer on disk — drop it so this agent is treated
+        // as a plain base-cwd agent going forward (a future restore won't keep
+        // re-probing a dead path).
+        worktreePath: worktreeGone ? undefined : a.worktreePath,
+        // Crush spawns bare (no positional protocol) and hands the seed back
+        // here; useHive types it after boot. Re-seeding a resumed agent is
+        // idempotent (it just re-reads its inbox per protocol). (ondev-b)
+        seedPrompt: res.seedPrompt,
+        carrying: undefined,
+        currentStation: 'desk',
+        recentTextTs: Date.now()
+      }
+    };
+  } catch (e) {
+    console.error('[restore] error for', a.id, e);
+    return { failure: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/** "start again" for an archived agent: the person asking is an explicit resume, so a hold on it is lifted first.
+ *  Resolves with why it could not start, or null once it is back on the floor. */
+export async function startArchivedAgent(a: Agent, config?: HarnessConfig | null): Promise<string | null> {
+  const held = await window.cth.controlSnapshot(a.id);
+  if (held?.paused || held?.halted) await window.cth.controlResume(a.id);
+  const outcome = await respawnAgent(a, config);
+  if ('failure' in outcome) return outcome.failure;
+  if ('agent' in outcome) useStore.getState().addAgent(outcome.agent);
+  return null;
+}
+
 /**
  * @param config used only to rebuild a spawn command for a restorable agent
  *        persisted before the `command` field existed.
@@ -98,94 +194,18 @@ export function useRestoreTeam(config?: HarnessConfig | null): RestoreTeamState 
         // Per-agent guard: one agent's failure (or a rejected IPC call) must NEVER
         // abort the others — an unhandled rejection here used to make the
         // entire restore a silent no-op after the first bad agent.
-        try {
-          const provider = inferAgentProvider(a.command, a.provider);
-          const command = (a.command ?? '').trim() || (config ? buildSpawnCommand(config, a.model, provider) : '');
-          if (!command || !a.cwd) {
-            // No spawn recipe (an old entry persisted before `command`, with no
-            // config to rebuild one). Keep it restorable and SAY why rather than
-            // silently dropping it — silent removal read as "nothing happened".
-            failures.push(`${a.name}: no saved command`);
-            return null;
-          }
-          const [exe, ...args] = tokenizeCommand(command);
-          const ptyId = a.ptyId ?? `pty-${a.id}`;
-          // An isolated agent's worktree SURVIVES an app restart on disk (it's only
-          // torn down on per-tab close / mid-session exit, not on quit). So re-enter
-          // that exact worktree as the cwd rather than re-isolating — `git worktree
-          // add` would conflict with the existing path/branch, and re-isolating would
-          // also lose the worktree's uncommitted work. cwd = the worktree means
-          // resume + seedSessionTranscript land in the CORRECT checkout.
-          // But the user may have manually pruned/deleted the worktree between runs —
-          // gitIsRepo (git rev-parse) returns false for a missing/invalid dir, so
-          // fall back to the base repo cwd rather than spawning into a dead path.
-          let cwd = a.cwd;
-          let worktreeGone = false;
-          if (a.worktreePath) {
-            if (await window.cth.gitIsRepo(a.worktreePath)) {
-              cwd = a.worktreePath;
-            } else {
-              worktreeGone = true;
-              console.warn(`[restore] worktree gone for ${a.id} (${a.worktreePath}); falling back to base repo ${a.cwd}`);
-            }
-          }
-          const res = await window.cth.spawnPty({
-            id: ptyId,
-            cwd,
-            command: exe,
-            provider,
-            args,
-            cols: 100,
-            rows: 30,
-            // Worktree (if any) already exists on disk — cd into it, don't create a
-            // new one (re-isolating would conflict on the existing path/branch and
-            // lose its uncommitted work).
-            isolate: false,
-            // Continue the worker's prior CLI session if one was recorded — the
-            // main process picks the provider's resume flag (Claude --resume,
-            // agy --conversation) and for Claude reattaches the transcript. The
-            // agent id is preserved across restart, so its registry entry,
-            // memory.md and inbox reattach by id. No-op without a recorded session.
-            resume: true,
-            hive: { id: a.id, name: a.name, provider, cwd, role: roleForHiveSpawn(a) }
-          });
-          if (res.ok) {
-            restored++;
-            return {
-                ...a,
-                provider,
-                ptyId,
-                archived: false,
-                status: 'idle',
-                // Surface the worktree fallback on the floor card; otherwise normal.
-                action: worktreeGone ? 'worktree gone — using base repo' : 'starting up',
-                // The worktree is no longer on disk — drop it so this agent is treated
-                // as a plain base-cwd agent going forward (a future restore won't keep
-                // re-probing a dead path).
-                worktreePath: worktreeGone ? undefined : a.worktreePath,
-                // Crush spawns bare (no positional protocol) and hands the seed back
-                // here; useHive types it after boot. Re-seeding a resumed worker is
-                // idempotent (it just re-reads its inbox per protocol). (ondev-b)
-                seedPrompt: res.seedPrompt,
-                carrying: undefined,
-                currentStation: 'desk',
-                recentTextTs: Date.now()
-            };
-          } else if ((res.error ?? '').includes('already exists')) {
-            // A live PTY with this id is already running (e.g. respawned at boot or
-            // by another path) — the agent isn't actually missing, so retire it from
-            // the restorable list rather than reporting a phantom failure.
-            alreadyLive++;
-            useStore.getState().removeRestorableAgent(a.id);
-          } else {
-            // Leave it restorable so the user can retry — but record WHY so the
-            // outcome is shown on the floor, not buried in the devtools console.
-            failures.push(`${a.name}: ${res.error ?? 'spawn failed'}`);
-            console.error('[restore] spawn failed for', a.id, res.error);
-          }
-        } catch (e) {
-          failures.push(`${a.name}: ${e instanceof Error ? e.message : String(e)}`);
-          console.error('[restore] error for', a.id, e);
+        const outcome = await respawnAgent(a, config);
+        if ('agent' in outcome) { restored++; return outcome.agent; }
+        if ('alreadyLive' in outcome) {
+          // A live PTY with this id is already running (e.g. respawned at boot or
+          // by another path) — the agent isn't actually missing, so retire it from
+          // the restorable list rather than reporting a phantom failure.
+          alreadyLive++;
+          useStore.getState().removeRestorableAgent(a.id);
+        } else {
+          // Leave it restorable so the user can retry — but record WHY so the
+          // outcome is shown on the floor, not buried in the devtools console.
+          failures.push(`${a.name}: ${outcome.failure}`);
         }
         return null;
       }));

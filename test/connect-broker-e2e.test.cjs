@@ -90,7 +90,7 @@ async function assemble(t, { grants = {}, trust = false, idpOpts } = {}) {
         mcpDefaults: cfg.mcpDefaults,
         mcpBroker: (cid) => (token !== undefined && mcpIds.includes(cid) ? { url: `${broker.url()}/m/${cid}`, authorization: `Bearer ${token}` } : undefined)
       });
-      const file = path.join(home, 'hive', 'agents', agentId, 'mcp-config.json');
+      const file = hive.mcpConfigPath(agentId);
       return { mcpIds, token, file };
     },
     agent(file) {
@@ -227,5 +227,5 @@ test('a second agent has no access of its own and gets no entry; one agent cut o
   await c.mgr.connect(ID);
   assert.deepEqual((await c.spawn('agent-A')).mcpIds, [ID]);
   assert.deepEqual((await c.spawn('agent-B')).mcpIds, [], 'an explicit "none" beats the default');
-  assert.equal(fs.existsSync(path.join(c.home, 'hive', 'agents', 'agent-B', 'mcp-config.json')), false, 'agent B was not even given a config');
+  assert.equal(fs.existsSync(new HiveManager(() => c.home).mcpConfigPath('agent-B')), false, 'agent B was not even given a config');
 });

@@ -1,6 +1,8 @@
 node_modules/
 node_modules
 out/
+# built from native/ by tools/build-native.cjs
+resources/native/
 dist/
 .DS_Store
 *.log

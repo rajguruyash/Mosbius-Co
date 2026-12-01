@@ -138,6 +138,9 @@ export interface McpRouteDeps {
   /** Runs the integrations marked `hosted`. When a capability is revoked, the servers it
    *  reached are stopped here at once, so a revoked agent's work does not keep running. */
   hosted?: HostedUpstream;
+  /** Why a tool call on a server the app runs is refused for this agent, or null. Such a
+   *  server acts outside the agent's sandbox, so its calls obey the agent's file policy. */
+  refusal?(agentId: string, integrationId: string, tool: string, input: unknown): string | null;
 }
 
 export interface McpMatch { id: string | null }
@@ -149,7 +152,7 @@ export type DiscoverResult =
   | { ok: true; tools: McpToolView[] }
   | { ok: false; code: 'unknown' | 'disabled' | 'sign_in_required' | 'unavailable' | 'upstream' };
 
-interface Verdict { allow: boolean; reason?: string; method?: string; tool?: string }
+interface Verdict { allow: boolean; reason?: string; method?: string; tool?: string; /** told to the agent only: never logged */ detail?: string }
 
 const sendJson = (res: ServerResponse, status: number, body: unknown): void => {
   const text = JSON.stringify(body);
@@ -330,6 +333,14 @@ export class McpRoute implements BrokerRoute<McpMatch> {
 
     const index = this.toolIndex.get(integ.id);
     const verdicts = parsed.messages.map((m) => this.decide(m, grant, integ, index));
+    if (integ.hosted && this.deps.refusal) {
+      parsed.messages.forEach((m, i) => {
+        if (m.method !== 'tools/call' || !verdicts[i].allow) return;
+        const params = (m.params ?? {}) as { name?: unknown; arguments?: unknown };
+        const why = this.deps.refusal!(cap.agentId, integ.id, String(params.name), params.arguments);
+        if (why) verdicts[i] = { allow: false, reason: 'refused by the file policy', method: 'tools/call', tool: loggable(String(params.name)), detail: why };
+      });
+    }
     // A tool list can only be filtered when it is the one thing asked for. Inside a batch its answer
     // would be forwarded whole, so a batch that asks for one is refused (and, like any batch, all of it).
     if (parsed.batch) {
@@ -379,6 +390,8 @@ export class McpRoute implements BrokerRoute<McpMatch> {
       const v = verdicts[i];
       const text = v.allow
         ? 'Not permitted: refused together with another request in the same batch'
+        : v.detail !== undefined
+          ? `Not permitted: ${v.detail}`
         : v.tool !== undefined
           ? `Not permitted: "${v.tool}" is not granted to this agent (${v.reason})`
           : `Not permitted: ${v.reason}`;
@@ -672,6 +685,11 @@ export class McpRoute implements BrokerRoute<McpMatch> {
   private ownsSession(agentId: string, integrationId: string, sessionId: string): boolean {
     const s = this.sessions.get(sessionId);
     return !!s && s.agentId === agentId && s.integrationId === integrationId;
+  }
+
+  /** Stop the servers the app runs for one agent, now (Pause or Halt); a later request starts them again. */
+  stopHosted(agentId: string): void {
+    this.deps.hosted?.close(agentId);
   }
 
   private sessionsOf(agentId: string, integrationId?: string): Array<[string, string]> {

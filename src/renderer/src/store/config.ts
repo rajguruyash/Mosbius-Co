@@ -14,6 +14,7 @@ import type {
   WebhookTrigger
 } from '@shared/triggers';
 import { isNewer } from '@shared/updateState';
+import { autoModeSupported } from '@shared/agentPosture';
 import modelCatalog from '@shared/modelCatalog.json';
 import type { CatalogModel, ModelCatalog } from '@shared/modelCatalogPayload';
 
@@ -411,6 +412,9 @@ export function decodeProviderModel(value: string): {
   }
 }
 
+/** The system this window runs on; outside the app (tests) the Mac. */
+const windowPlatform = (): string => (typeof window !== 'undefined' ? window.cth?.platform : undefined) ?? 'darwin';
+
 /** Build the command line to feed into spawnPty, honoring the provider's flags,
  *  autoMode, and an optional per-agent model override. Claude keeps the user's
  *  configured `defaultCommand`; other providers use their preset binary so the
@@ -418,15 +422,18 @@ export function decodeProviderModel(value: string): {
 export function buildSpawnCommand(
   config: Pick<HarnessConfig, 'defaultCommand' | 'autoMode'>,
   model?: string,
-  provider: AgentProvider = inferAgentProvider(config.defaultCommand)
+  provider: AgentProvider = inferAgentProvider(config.defaultCommand),
+  platform: string = windowPlatform()
 ): string {
   const preset = providerPreset(provider);
-  // Claude keeps the user's configured defaultCommand; custom falls back to it
-  // too; every other provider (codex, grok, kimi, agy) uses its preset binary so the app
-  // works even without Claude installed.
+  // Claude keeps the user's configured defaultCommand (a path or a wrapper), unless it
+  // is another engine's program, which would be started with Claude's options and exit;
+  // custom falls back to it too; every other provider (codex, grok, kimi, agy) uses its
+  // preset binary so the app works even without Claude installed.
+  const claudes = !!config.defaultCommand && ['claude', 'custom'].includes(inferAgentProvider(config.defaultCommand));
   const base =
     provider === 'claude'
-      ? config.defaultCommand || preset.defaultCommand
+      ? (claudes ? config.defaultCommand : preset.defaultCommand)
       : provider === 'custom'
         ? config.defaultCommand || ''
         : preset.defaultCommand;
@@ -437,9 +444,9 @@ export function buildSpawnCommand(
     const m = /\s/.test(model) ? `"${model}"` : model;
     cmd = `${cmd} ${preset.modelFlag} ${m}`;
   }
-  // Auto (skip-permissions) mode appends each provider's own flag — Claude's
-  // bypassPermissions, Codex's dangerous bypass, Grok's always-approve, Kimi's
-  // auto, or agy's skip flag.
-  if (config.autoMode && preset.autoFlag) cmd = `${cmd} ${preset.autoFlag}`;
+  // Auto mode appends the provider's own flag, only where its security boundaries
+  // were verified (autoModeSupported). The main process applies the same rule to
+  // whatever command reaches it.
+  if (config.autoMode && preset.autoFlag && autoModeSupported(provider, platform)) cmd = `${cmd} ${preset.autoFlag}`;
   return cmd;
 }

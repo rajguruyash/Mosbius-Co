@@ -24,7 +24,10 @@ export async function linkWorktreeDeps(baseDir: string, worktreeDir: string): Pr
   }
 
   try {
-    await symlink(baseNodeModules, worktreeNodeModules, process.platform === 'win32' ? 'junction' : null);
+    // A base that is itself a worktree links on to the project: point there directly, so deleting that worktree
+    // does not break this one's packages.
+    const target = (await lstat(baseNodeModules)).isSymbolicLink() ? await realpath(baseNodeModules) : baseNodeModules;
+    await symlink(target, worktreeNodeModules, process.platform === 'win32' ? 'junction' : null);
     return { ok: true, skipped: false };
   } catch (error) {
     return { ok: false, error: String(error) };

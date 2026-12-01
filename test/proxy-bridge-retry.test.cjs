@@ -32,8 +32,8 @@ test('a bind that fails once and then succeeds leaves the agent fully proxied', 
   const inj = await spawnCrush(hive);
   assert.equal(calls, 2, 'retried exactly once after the transient failure');
   assert.equal(inj.degraded, undefined);
-  assert.equal(inj.env.CRUSH_GLOBAL_CONFIG, path.join(home, 'hive', 'agents', 'crush-1'));
-  const cfg = JSON.parse(fs.readFileSync(path.join(home, 'hive', 'agents', 'crush-1', 'crush.json'), 'utf8'));
+  assert.equal(inj.env.CRUSH_GLOBAL_CONFIG, hive.agentRuntimeDir('crush-1'));
+  const cfg = JSON.parse(fs.readFileSync(path.join(hive.agentRuntimeDir('crush-1'), 'crush.json'), 'utf8'));
   assert.equal(cfg.providers.openai.base_url, 'http://127.0.0.1:43210');
   assert.ok(!events.some(([ch]) => ch === 'hive:degraded'));
 });
@@ -50,7 +50,7 @@ test('a bind that never succeeds is retried, then surfaced: spawn result, log.js
   assert.equal(calls, 3, 'three attempts before giving up');
   // Deliberate degradation: routing untouched, the CLI still runs.
   assert.equal(inj.env.CRUSH_GLOBAL_CONFIG, undefined);
-  assert.equal(fs.existsSync(path.join(home, 'hive', 'agents', 'crush-1', 'crush.json')), false);
+  assert.equal(fs.existsSync(path.join(hive.agentRuntimeDir('crush-1'), 'crush.json')), false);
   // ...but never silent.
   assert.match(inj.degraded, /without hive events/);
   assert.match(inj.degraded, /Crush Worker/);

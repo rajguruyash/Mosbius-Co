@@ -225,6 +225,22 @@ export function remoteControlCommandForProvider(
   return name ? `/remote-control ${name}` : '/remote-control';
 }
 
+/** How long a new Claude may take to announce its session before it is typed to anyway. */
+export const SESSION_START_WAIT_MS = 15_000;
+/** How long it must have drawn nothing before the first keys. */
+export const FIRST_TYPING_QUIET_MS = 1500;
+
+/**
+ * Whether a just-started Claude can be typed to. Typed while it is still starting, the keys wait unread and arrive
+ * together, so Enter is read as part of a paste and "/remote-control Ted" runs into the text after it. So: it has
+ * announced its session (or had long enough) and has stopped drawing.
+ */
+export function readyForFirstTyping(p: { hasOutput?: boolean; lastOutputAt?: number; now: number; startedAt: number; sessionStarted: boolean }): boolean {
+  if (p.hasOutput === false || !p.lastOutputAt) return false;
+  if (!p.sessionStarted && p.now - p.startedAt < SESSION_START_WAIT_MS) return false;
+  return p.now - p.lastOutputAt >= FIRST_TYPING_QUIET_MS;
+}
+
 /** Initial TUI output needs a short provider-specific settle before typing. */
 export function terminalReadySettleMs(provider: AgentProvider): number {
   switch (provider) {

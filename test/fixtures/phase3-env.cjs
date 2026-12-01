@@ -63,7 +63,7 @@ async function assemble(t, { ids = ['gmail'], grants = {}, classes, idpOpts, env
         mcpDefaults: cfg.mcpDefaults,
         mcpBroker: (cid) => (token !== undefined && mcpIds.includes(cid) ? { url: `${broker.url()}/m/${cid}`, authorization: `Bearer ${token}` } : undefined)
       });
-      return { inj, token, mcpIds, file: path.join(home, 'hive', 'agents', agentId, 'mcp-config.json') };
+      return { inj, token, mcpIds, file: hive.mcpConfigPath(agentId) };
     },
     /** teardownPty's MCP part. */
     teardown(agentId, ptyId = `pty-${agentId}`) {

@@ -36,7 +36,8 @@ function tmpHome(t) {
   return home;
 }
 
-const agentDir = (home) => path.join(home, 'hive/agents/a1');
+/** Where the app keeps one agent's CLI settings and tool config: outside the hive, where agents cannot write. */
+const agentDir = (home) => new HiveManager(() => home).agentRuntimeDir('a1');
 const readJson = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
 /** The servers an agent was given. An agent with none has no config file at all, which is
  *  the stricter state (nothing was even written), so absence reads as "no servers". */

@@ -581,6 +581,24 @@ export interface WorkerSnapshot {
   releasing: boolean;
   status: 'releasing' | 'working';
 }
+/** Something a Codex agent's folders held that could run a program (src/main/security/projectGuard.ts). */
+export interface GuardFindingView {
+  id: string; session: string; agentId: string; agentName: string; at: number;
+  kind: 'hook' | 'git-setting' | 'git-link' | 'tool-settings';
+  outcome: 'set-aside' | 'changed' | 'failed';
+  path: string; name: string; values?: string[]; behind?: string[]; error?: string;
+}
+/** One agent worktree as the Workers tab shows it, with what deleting it would lose. */
+export interface AgentWorktreeView {
+  folder: string; path: string; repo: string | null; branch: string | null;
+  holdsWork: boolean; fingerprint: string; broken?: string; inUse: boolean;
+  owner: { id: string; name: string } | null;
+  holds: {
+    changed: string[]; untracked: string[]; ignored: string[]; nested: string[];
+    operation: string | null; loneCommits: number; unknown: string | null;
+  } | null;
+}
+
 /** A worker worktree preserved at teardown, awaiting integration + GC. */
 export interface PreservedWorktreeSnapshot {
   workerId: string;
@@ -614,6 +632,10 @@ const api = {
     ipcRenderer.invoke('pty:redraw', id),
   killPty: (id: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('pty:kill', id),
+  /** Open a terminal of the person's own in the folder an agent works in. The window picks the id (shell-…) and
+   *  listens to it before asking, so nothing the shell prints is missed; the main process picks the folder. */
+  openUserShell: (request: { id: string; agentId: string; ptyId?: string }): Promise<{ ok: true; id: string; cwd: string } | { ok: false; error: string }> =>
+    ipcRenderer.invoke('shell:open', request),
   listPtys: (): Promise<Array<{
     id: string;
     cwd: string;
@@ -803,9 +825,30 @@ const api = {
   /** Live ephemeral workers + worktrees preserved awaiting integration/GC. */
   listWorkers: (): Promise<{ live: WorkerSnapshot[]; preserved: PreservedWorktreeSnapshot[]; maxWorkers: number }> =>
     ipcRenderer.invoke('workers:list'),
-  /** Manually stop a live ephemeral worker (safety-gated teardown; work preserved). */
+  /** Manually stop a live ephemeral worker (its worktree stays). */
   stopWorker: (workerId: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('workers:stop', workerId),
+
+  // ─── Agent worktrees (Workers tab) ─────────────────────────────────────
+  /** Every worktree the app made, what each holds, and whether a terminal is running in it. */
+  agentWorktrees: (): Promise<{ ok: true; worktrees: AgentWorktreeView[] } | { ok: false; error: string }> =>
+    ipcRenderer.invoke('worktrees:list'),
+  /** Delete one, because the person asked. `discard` is their agreement to lose what it holds, as `fingerprint` saw it. */
+  deleteAgentWorktree: (request: { path: string; fingerprint: string; discard: boolean }): Promise<{ ok: true } | { ok: false; reason?: string; error: string }> =>
+    ipcRenderer.invoke('worktrees:delete', request),
+
+  // ─── Set aside: programs a Codex agent left in its folders ─────────────
+  /** What was set aside, and what changed and was left as it is. */
+  guardList: (): Promise<{ ok: true; items: GuardFindingView[] } | { ok: false; error: string }> => ipcRenderer.invoke('guard:list'),
+  /** Put one back where it was, because the person asked: it can run again. */
+  guardKeep: (id: string): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('guard:keep', id),
+  /** Take one off the list; what was set aside stays so. */
+  guardDismiss: (id: string): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('guard:dismiss', id),
+  onGuardChanged: (cb: () => void): (() => void) => {
+    const listener = (): void => cb();
+    ipcRenderer.on('guard:changed', listener);
+    return () => ipcRenderer.removeListener('guard:changed', listener);
+  },
 
   // ─── Semantic memory (MemPalace CLI) ─────────────────────────────────────
   memoryStatus: (): Promise<MemoryStatus> => ipcRenderer.invoke('hive:memoryStatus'),

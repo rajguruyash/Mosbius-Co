@@ -120,7 +120,7 @@ test('nothing about the provider reaches a Codex agent: no upstream address, no 
 test('the capability is written to no file: not the isolated CODEX_HOME, not the agent folder', async (t) => {
   const home = tmpHome(t);
   const token = cap();
-  const { inj } = await spawnCodex(home, {
+  const { hive, inj } = await spawnCodex(home, {
     mcpDefaults: { notion: { enabled: true } },
     mcpBroker: () => ({ url: URL_OF('notion'), authorization: `Bearer ${token}` })
   });
@@ -131,7 +131,7 @@ test('the capability is written to no file: not the isolated CODEX_HOME, not the
     assert.equal(body.includes(token), false, `the capability was written to ${path.relative(home, f)}`);
   }
   // Claude's MCP config file is not produced for a Codex agent
-  assert.equal(fs.existsSync(path.join(home, 'hive', 'agents', 'c1', 'mcp-config.json')), false);
+  assert.equal(fs.existsSync(hive.mcpConfigPath('c1')), false);
 });
 
 test('the user\'s own shell exclusions are kept, not replaced', async (t) => {

@@ -215,8 +215,9 @@ test('the terminal counts at the submit boundary, not at pty:write', () => {
   // pty:write fires on every keystroke — counting there is the keystroke trap.
   assert.ok(!main.includes("ipcMain.handle('pty:write'") ||
     !/pty:write[\s\S]{0,400}?trackMessageSent/.test(main), 'pty:write must not count messages');
-  // The count sits in the onData handler, gated on an actual submitted line.
-  assert.match(pool, /if \(submitted && !pasted\) void window\.cth\.trackMessageSent\('terminal'\);/);
+  // The count sits in the onData handler, gated on an actual submitted line, in an agent's terminal only: a line typed
+  // into the person's own shell is not a message.
+  assert.match(pool, /if \(submitted && !pasted && !ptyId\.startsWith\('shell-'\)\) void window\.cth\.trackMessageSent\('terminal'\);/);
   // …and `submitted` is only ever set where a non-trivial line was flushed.
   assert.match(pool, /if \(t\.length >= 2\) \{\s*entry\.onPrompt\?\.\(t\);\s*submitted = true;\s*\}/);
   // …and a bracketed paste is excluded, so a multi-line paste is not N messages.

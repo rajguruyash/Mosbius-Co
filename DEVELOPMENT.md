@@ -386,6 +386,7 @@ npm run docs:gen       # regenerate the generated parts of DEVELOPMENT.md and IN
 npm run docs:check     # fail if those parts are out of date
 npm run website:build  # regenerate the website's data and check its links and claims
 npm run website:check  # the same checks, writing nothing: fails if a generated file is stale
+npm run website:gifs   # re-record the README's animations (screenshots/motion/*.gif) from the page; needs ffmpeg
 ```
 
 `npx vite --config vite.lab.config.ts` serves only the floor, with stand-in agents, at `http://localhost:5199/lab.html`.

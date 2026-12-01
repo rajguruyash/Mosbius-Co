@@ -1,12 +1,12 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, powerMonitor, powerSaveBlocker, screen, shell, Notification } from 'electron';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   rmSync, existsSync, readFileSync, readdirSync, statSync, cpSync, writeFileSync,
   unlinkSync, mkdirSync, renameSync, createWriteStream, copyFileSync, lstatSync,
   readlinkSync, symlinkSync
 } from 'node:fs';
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
-import { join, resolve, sep, basename, dirname, isAbsolute } from 'node:path';
+import { join, resolve, sep, basename, dirname, isAbsolute, parse } from 'node:path';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { request as httpsRequest } from 'node:https';
@@ -33,9 +33,10 @@ import { normalizeWeekly, weeklyDelayMs } from '../shared/weeklySchedule';
 import {
   getBranch, getStatus, getLog, getBranches, getAheadBehind, isRepo, getDiff, mainRepoRoot,
   addWorktree, removeWorktree, worktreeHasUnintegratedWork, worktreeIsGcSafe,
-  getLogGraph, getCommitFiles, getFileAtRev, compareRefs, listWorktrees, checkoutRef
-} from './git';
+  getLogGraph, getCommitFiles, getFileAtRev, compareRefs, listWorktrees, checkoutRef, linkedWorktree } from './git';
 import { linkWorktreeDeps, unlinkWorktreeDeps } from './worktreeDeps';
+import { deleteAgentWorktree, freeWorktreePath, listAgentWorktrees, type AgentWorktree } from './agentWorktrees';
+import { isWithin, real, temporaryFolders } from './security/filePolicy';
 import { HiveManager, redactSecrets, type AgentMeta, type HiveMessage, type HiveTask } from './hive';
 import { HookServer } from './hooks';
 import { setupHuddle, type HuddleRuntime } from './huddleSetup';
@@ -79,7 +80,7 @@ import { PackageStore, type EnsureResult } from './mcpPackages';
 import { createMcpCredentialProvider, localServerEnv, localServerSecrets, serverBaseEnv } from './mcpCredentials';
 import { ConnectionManager } from './connect/manager';
 import { isPlausibleClientId, type ConnectMethod } from '../shared/connect';
-import { resolveLaunch } from './mcpLaunch';
+import { resolveLaunch, serverLaunch } from './mcpLaunch';
 import type { ConnectionState } from './oauth/provider';
 import type { McpGrants } from './broker/permissions';
 import { isTrustedSender } from './ipcSender';
@@ -97,6 +98,21 @@ import { validateBaseUrl, buildAuthHeaders, resolveUpstreamUrl, secretRefFor, IN
 import { RosterStore } from './roster';
 import { buildWorkerLaunch } from './workerLaunch';
 import { ControlRegistry } from './control';
+import { AgentProcessControl, enforceControls, type StopReport } from './security/agentProcesses';
+import { loadHeld, saveHeld } from './security/controlState';
+import { securityDirs, procguardPath, codexHelperPath } from './security/appDirs';
+import { CodexRuntime } from './security/codexRuntime';
+import { codexNotSetUp, sandboxCodex } from './security/codexLaunch';
+import { nativeCodex } from './security/codexBinary';
+import { CodexSelfTest } from './security/codexSelfTest';
+import { claudeProjectExecutables } from './security/projectConfig';
+import { ProjectGuard, type Finding } from './security/projectGuard';
+import { gitEnvironment, gitProgram } from './security/safeGit';
+import { checkUnattendedSpawn } from './security/spawnPolicy';
+import { tokenizeCommand } from '../shared/commandLine';
+import { AuthorizedFolders } from './security/authorizedFolders';
+import { finalizeAgentArgs, autoModeSupported } from '../shared/agentPosture';
+import { openUserShell } from './userShell';
 import { WorkerWakeWatchdog, WORKER_WAKE_REPORT_MS, activityEvidenceAt, type WorkerWakeFacts } from './workerWake';
 import { inboxNudgeText } from '../shared/hiveNudge';
 import { resolveGodName } from '../shared/godIdentity';
@@ -191,6 +207,8 @@ function runCodexDaemonCommand(
 /** Start/enable one managed remote-control daemon for this isolated Codex home,
  * then point the TUI at its app-server socket. Failure is non-fatal: the worker
  * still starts as a normal local Codex session. */
+const CODEX_REMOTE_VERIFIED: boolean = false;
+
 async function enableCodexRemoteForSpawn(
   opts: SpawnOptions & { hive?: AgentMeta },
   agentId: string
@@ -278,11 +296,77 @@ const hive = new HiveManager(
     const wc = liveWebContents();
     if (!wc) return false;
     try { wc.send(channel, payload); return true; } catch { return false; }
-  }
+  },
+  // what agents must not touch, and their sandbox fences, live in the app's own data folder
+  () => securityDirs(app.getPath('userData'))
 );
 // #7C — operator control state (pause/gate/steer/halt), read by the HookServer
 // when deciding hook returns.
 const control = new ControlRegistry();
+// The folders the person has started an agent in: the only ones the spawn queue and voice may use.
+const authorizedFolders = new AuthorizedFolders(join(app.getPath('userData'), 'authorized-folders.json'));
+// Pause and Halt act on processes too: every process an agent has is frozen or ended, whoever pressed the control.
+const processControl = new AgentProcessControl({
+  target: (agentId) => {
+    const ptyId = [...ptyToAgent].find(([, agent]) => agent === agentId)?.[0];
+    return { rootPid: ptyManager.list().find((p) => p.id === ptyId)?.pid, fence: hive.fenceOf(agentId) };
+  },
+  helper: () => procguardPath({ packaged: app.isPackaged, appRoot: app.getAppPath(), resources: process.resourcesPath }),
+  log: (line) => console.warn(`[control] ${line}`)
+});
+const isHeld = (agentId: string): boolean => control.holdReason(agentId) !== null;
+hive.setHeldCheck(isHeld);
+enforceControls(control, processControl, (agentId, change, report: StopReport) => {
+  // the integrations the agent was using stop now, and refuse it until Resume
+  if (change !== 'resume') { try { integrationBroker.stopRequests(agentId); } catch (e) { console.error('[control] broker stop failed:', e); } }
+  hive.appendLog({ kind: 'control', agentId, change, processes: report.pids.length, survivors: report.survivors.length, sandboxChecked: report.sandboxChecked });
+  if (report.survivors.length) breakerToast('Halt could not end everything', `${report.survivors.length} process(es) of an agent are still running. Quit the app to end them.`);
+});
+// On macOS a Codex agent runs jailed, and its commands and file edits in the app's sandbox (security/codexRuntime.ts).
+const codexHelper = (): string | null => codexHelperPath({ packaged: app.isPackaged, appRoot: app.getAppPath(), resources: process.resourcesPath });
+const codexRuntime = new CodexRuntime({
+  dir: join(securityDirs(app.getPath('userData')).runtime, 'codex'),
+  sandboxed: (fence) => processControl.sandboxedBy(fence),
+  hook: (payload) => hookServer.answer(payload),
+  failed: (agentId, why) => stopSandboxedCodex(agentId, why),
+  held: (agentId) => isHeld(agentId),
+  log: (line) => console.warn(`[codex] ${line}`)
+});
+/** Which terminal holds each Codex agent's command server: only its end takes it down. */
+const codexOwner = new Map<string, string>();
+/** A Codex version the app has not tested yet is tried offline first (security/codexSelfTest.ts). */
+const codexSelfTest = new CodexSelfTest({
+  dir: join(securityDirs(app.getPath('userData')).runtime, 'codex-selftest'),
+  helper: codexHelper,
+  sandboxed: (fence) => processControl.sandboxedBy(fence),
+  log: (line) => console.warn(`[codex] ${line}`)
+});
+/** The command server never came, or went away: the agent is ended, and the person told why. */
+function stopSandboxedCodex(agentId: string, why: string): void {
+  const ptyId = codexOwner.get(agentId);
+  hive.appendLog({ kind: 'codex-stopped', agentId, why });
+  breakerToast('A Codex agent was stopped', `Mosbius & Co stopped it because ${why}. Nothing runs without the app's sandbox. Restart it to try again.`);
+  if (!ptyId) return;
+  ptyManager.announce(ptyId, `Mosbius & Co stopped this agent: ${why}.`);
+  processControl.kill(agentId);
+  ptyManager.kill(ptyId);
+  teardownPty(ptyId);
+}
+/** A CLI's sandbox rules on paths, so it cannot catch everything an agent leaves: the app watches the folders of Claude
+ *  Code and Codex agents, makes a program that appears there unable to run and tells the person (security/projectGuard.ts). */
+const projectGuard = new ProjectGuard({
+  dir: join(securityDirs(app.getPath('userData')).runtime, 'project-guard'),
+  alive: (agentId) => processControl.find(agentId).length > 0,
+  trusted: (content) => shippedSkills().has(createHash('sha256').update(content).digest('hex')),
+  hooksPath: () => ownHooksPath(),
+  onFound: (found) => tellOfFindings(found),
+  onChange: () => { for (const w of allWindows) { if (!w.isDestroyed()) w.webContents.send('guard:changed'); } },
+  onTruncated: (agentId) => tellOfUnchecked(agentId),
+  log: (line) => console.warn(`[project-guard] ${line}`)
+});
+/** Held agents are remembered where agents cannot write, so a restart never lets one run without a Resume. */
+const heldFile = (): string => join(securityDirs(app.getPath('userData')).runtime, 'control.json');
+control.onChange(() => { try { saveHeld(heldFile(), control.heldAgents()); } catch (e) { console.error('[control] could not remember the held agents:', e); } });
 // Stage 7A — the live observability tap. Receives Claude Code's first-party OTel
 // over loopback OTLP/JSON and exposes the locked usage-provider seam. resolveCwd
 // lets the transcript fallback find an agent's cwd from the hive registry.
@@ -398,7 +482,7 @@ let floorSeq = 0;
 let allowQuit = false;
 
 /** Agents spawned with `isolate: true` get a dedicated git worktree; this maps
- *  the agent/pty id → the worktree path so we can tear it down on kill. */
+ *  the agent/pty id → the worktree path (an ended terminal never removes it). */
 const worktreePaths = new Map<string, string>();
 /** id → the original repo cwd the worktree was created from (needed to run
  *  `git worktree remove` from the parent tree, not the worktree itself). */
@@ -413,13 +497,15 @@ interface WorkerRec {
   baseBranch: string;     // the branch its worktree was cut from (for ahead-of-base)
   spawnedAt: number;      // epoch ms
   releasing?: boolean;    // kill issued; awaiting teardownPty (skip re-processing)
+  /** The app released it after it reported done: only then may the clean-up reclaim its worktree. */
+  finished?: boolean;
   /** Per-worker TOTAL-token cap from the spawn-request (overrides the config
    *  default). 0/undefined = no per-request cap. P4 plumbing — unlimited today. */
   tokenCap?: number;
 }
 /** Live ephemeral workers by id. Populated by the spawn-request watcher; consulted
- *  by teardownPty so a finished/crashed/reaped worker's worktree is PRESERVED (not
- *  force-removed) when it holds unintegrated work — god is the sole integrator. */
+ *  by teardownPty, which never removes a worktree: only the clean-up may, for a worker
+ *  that finished and left nothing behind — god is the sole integrator. */
 const liveWorkers = new Map<string, WorkerRec>();
 
 /** The loopback broker. Workers reach registered REST integrations through it without
@@ -592,7 +678,8 @@ function launchFor(integrationId: string, agentId: string): StdioLaunch | undefi
   const env = localServerEnv(entry, process.env, userShellPath());
   const secrets = localServerSecrets(entry, integrations.getSecret(`mcp:${integrationId}`));
   if (!env || !secrets) return undefined;
-  return resolveLaunch(entry, installed, cwd, env, secrets);
+  const launch = resolveLaunch(entry, installed, cwd, env, secrets);
+  return launch && serverLaunch(entry, launch);
 }
 const stdioHost = new StdioHost({ launch: launchFor });
 /** Whether the broker can serve an integration to a NEW agent right now. */
@@ -641,6 +728,7 @@ const integrationBroker = new IntegrationBroker({
   getRecord: integrations.getRecord,
   getSecret: integrations.getSecret
 }, {
+  held: isHeld,
   // A worker reaches a REST integration only through a grant that covers each request's
   // method and path; every request, allowed or refused, is recorded (metadata only).
   rest: {
@@ -672,6 +760,8 @@ const integrationBroker = new IntegrationBroker({
       handle: (integrationId, agentId, body, signal) => stdioHost.handle(integrationId, agentId, body, signal),
       close: (agentId, integrationId) => stdioHost.close(agentId, integrationId)
     },
+    // a server the app runs obeys the calling agent's file policy, whatever its CLI checked
+    refusal: (agentId, integrationId, tool, input) => hive.fileRefusal(agentId, `mcp__${integrationId}__${tool}`, input),
     grants: currentMcpGrants,
     audit: (e) => {
       mcpAudit.push(e);
@@ -726,9 +816,9 @@ const BACKEND_KEY_ENV: Record<string, string> = {
 };
 const providerKeyRef = (backend: string): string => `apikey:${backend}`;
 
-/** A worker worktree that teardown PRESERVED because it held unintegrated work.
- *  Tracked so the GC sweep can reclaim it (+ its scratch dir) once the work lands
- *  in base or the worktree is removed by hand — see gcPreservedWorktrees(). */
+/** A worktree an ended worker left. A finished worker's is looked at by the clean-up, which reclaims it (+ its
+ *  scratch dir) once it holds nothing and its work is in base — see gcPreservedWorktrees(). Any other end keeps it
+ *  until the person deletes it. */
 interface PreservedWorktree {
   workerId: string;
   wtPath: string;
@@ -737,20 +827,29 @@ interface PreservedWorktree {
   scratchDir: string | null; // HIVE_ROOT/agents/<workerId> — removed alongside the worktree
   slack?: { channel: string; thread_ts: string };
   preservedAt: number;    // epoch ms
+  reclaim: boolean;       // the worker finished: the clean-up may remove it once it holds nothing
 }
-/** Preserved worker worktrees awaiting integration, keyed by worktree path. The GC
- *  sweep drains this: an entry is removed (worktree + scratch GC'd) only when the
- *  work is provably integrated, or when the worktree is already gone from disk. */
+/** Is any terminal running in this folder? Paused agents count: their processes are still there. */
+function terminalIn(tree: string): boolean {
+  return ptyManager.listAll().some((p) => isWithin(real(p.cwd), real(tree)));
+}
+
+/** An agent starting in a worktree an ended worker left makes it that agent's again: the clean-up leaves it. */
+function keepOccupiedWorktree(cwd: string): void {
+  for (const [key, e] of [...preservedWorktrees]) if (isWithin(real(cwd), real(e.wtPath))) preservedWorktrees.delete(key);
+}
+
+/** Ended workers' worktrees, keyed by path. The sweep removes a finished worker's only when it provably holds
+ *  nothing and its work is integrated; an entry also goes when its worktree is already gone from disk. */
 const preservedWorktrees = new Map<string, PreservedWorktree>();
 
 /**
- * Tear down everything tied to a PTY id: archive its hive agent, remove its
- * isolated git worktree, and drop the bookkeeping-map entries. Runs on BOTH an
- * explicit `pty:kill` AND a natural PTY exit (the child finished, crashed, or
- * was killed externally) — without this the agent stays "active" (broadcasts
- * keep mailing a dead inbox), the worktree orphans (plus a dangling `git
- * worktree` registration in the user's real repo), and the maps leak an entry
- * per dead PTY.
+ * Tear down everything tied to a PTY id: archive its hive agent and drop the
+ * bookkeeping-map entries. Runs on BOTH an explicit `pty:kill` AND a natural PTY
+ * exit (the child finished, crashed, or was killed externally) — without this
+ * the agent stays "active" (broadcasts keep mailing a dead inbox) and the maps
+ * leak an entry per dead PTY. It never removes the agent's worktree: whatever
+ * ends a terminal, the work in it stays.
  *
  * Idempotent: guarded on map presence and the already-idempotent
  * `hive.setArchived`, so a double call is a harmless no-op. NOTE: an explicit
@@ -774,6 +873,8 @@ function teardownPty(id: string): void {
   // 0) Revoke this id's broker capability (if any). Idempotent + harmless for a
   //    non-worker PTY; ensures a dead worker's token can never reach an integration.
   try { integrationBroker.revoke(id); } catch { /* best-effort */ }
+  // A last look at what the agent left; its folders stay watched while any of its processes lives.
+  void projectGuard.end(id).catch((e) => console.error('[project-guard] the last look failed:', e));
   //    ...and its MCP capability, and the config file that carries it. Only if THIS PTY is the
   //    one that holds it: a respawn of the same agent may already have minted a newer one.
   try {
@@ -788,6 +889,8 @@ function teardownPty(id: string): void {
   } catch { /* best-effort */ }
   // 1) Archive the agent — retained + flagged; only live-PTY agents are active.
   const agentId = ptyToAgent.get(id);
+  // ...and its Codex command server, if this terminal holds it.
+  if (agentId && codexOwner.get(agentId) === id) { codexOwner.delete(agentId); codexRuntime.stop(agentId); }
   if (agentId) {
     // A kill is a clean end. (A natural exit has already reported its real code and signal, and this is then a no-op.)
     try { huddle?.noteExit(agentId, { exitCode: 0 }); } catch { /* the Huddle must not break teardown */ }
@@ -808,24 +911,17 @@ function teardownPty(id: string): void {
       try { hive.setArchived(agentId, true); } catch (e) { console.error('[hive] setArchived failed:', e); }
     }
   }
-  // 2) Remove the isolated worktree, if any. Non-blocking; errors are logged.
+  // 2) The isolated worktree stays. No end of a terminal removes one — Kill, restart, crash, exit, a stop of any
+  //    kind: the person deletes it (Workers tab), and only a finished worker's empty one is reclaimed by the clean-up.
   const wtPath = worktreePaths.get(id);
   if (wtPath) {
     const origCwd = worktreeOrigins.get(id) ?? wtPath;
     worktreePaths.delete(id);
     worktreeOrigins.delete(id);
-    // Ephemeral workers get a SAFETY-GATED teardown: never auto-remove a worktree
-    // that holds unintegrated work. This sits INSIDE teardownPty so it covers ALL
-    // teardown routes — a worker that finished (controller kill), crashed, or was
-    // idle-reaped all land here. Normal agents keep the immediate force-remove.
     const worker = liveWorkers.get(id);
     if (worker) {
       liveWorkers.delete(id);
       void finalizeWorkerWorktree(wtPath, origCwd, worker);
-    } else {
-      void removeWorktree(origCwd, wtPath)
-        .then(r => { if (!r.ok) console.error('[worktree] removeWorktree failed:', r.error); })
-        .catch(e => console.error('[worktree] removeWorktree threw:', e));
     }
   }
   // A worker whose isolation failed (non-repo cwd) has no worktree to gate above —
@@ -859,45 +955,36 @@ function informGod(subject: string, body: string, slack?: { channel: string; thr
   }
 }
 
-/** Gated worktree teardown for an ephemeral worker: remove it ONLY when it holds no
- *  unintegrated work; otherwise leave it (and its branch) in place and ping god, the
- *  sole integrator. Async + best-effort; on any uncertainty it KEEPS the worktree
- *  (fail-safe — never auto-discard possibly-valuable work). */
+/** What an ended worker leaves. Nothing is removed here. A worker the app released after it reported done is left to
+ *  the clean-up, which reclaims its worktree only once it holds nothing; one that ended any other way (crash, exit,
+ *  stop, reap) keeps it until the person deletes it. Work left in it is reported to god, the sole integrator. Async +
+ *  best-effort; any doubt counts as work. */
 async function finalizeWorkerWorktree(wtPath: string, origCwd: string, worker: WorkerRec): Promise<void> {
+  const reclaim = worker.finished === true;
+  // Tracked for the Workers tab, and for the clean-up when the worker finished (its identity lives here: it is gone
+  // from liveWorkers by now). The scratch dir is only ever reclaimed with a finished worker's worktree: it holds
+  // memory.md, which the MemPalace miner ingests asynchronously, so even then it waits for the throttled sweep.
+  preservedWorktrees.set(wtPath, {
+    workerId: worker.workerId, wtPath, origCwd, baseBranch: worker.baseBranch,
+    scratchDir: workerScratchDir(worker.workerId), slack: worker.slack, preservedAt: Date.now(), reclaim
+  });
   try {
-    const deps = await unlinkWorktreeDeps(origCwd, wtPath);
-    if (!deps.ok) console.error('[worktree] dependency unlink failed:', deps.error);
-    const work = await worktreeHasUnintegratedWork(wtPath, worker.baseBranch);
-    if (work.keep) {
-      console.warn(`[worker] PRESERVING worktree with unintegrated work: ${wtPath} (${work.detail})`);
-      // Track it so the GC sweep can reclaim it (+ scratch dir) once integrated —
-      // the worker is gone from liveWorkers by now, so its identity lives here.
-      preservedWorktrees.set(wtPath, {
-        workerId: worker.workerId, wtPath, origCwd, baseBranch: worker.baseBranch,
-        scratchDir: workerScratchDir(worker.workerId), slack: worker.slack, preservedAt: Date.now()
-      });
-      informGod(
-        `[worker worktree preserved] ${worker.workerId}`,
-        `Ephemeral worker ${worker.workerId} ended but its worktree holds unintegrated work, so it was NOT auto-removed (you are the sole integrator).\n`
-        + `Worktree: ${wtPath}\nBranch: ${work.branch}\nState: ${work.detail}\n`
-        + `Review/merge it — it will be auto-reclaimed once its work lands in ${worker.baseBranch}, or remove it now with: git -C "${origCwd}" worktree remove "${wtPath}"`,
-        worker.slack
-      );
-      return;
+    if (reclaim) {
+      const deps = await unlinkWorktreeDeps(origCwd, wtPath);
+      if (!deps.ok) console.error('[worktree] dependency unlink failed:', deps.error);
     }
-    const r = await removeWorktree(origCwd, wtPath);
-    if (!r.ok) { console.error('[worker] removeWorktree failed:', r.error); return; }
-    // Worktree is gone (clean/integrated at teardown), but DEFER its scratch-dir
-    // cleanup to the throttled GC sweep rather than deleting it synchronously here:
-    // HIVE_ROOT/agents/<id> holds the worker's memory.md and the MemPalace miner
-    // ingests it asynchronously, so an immediate delete can beat the miner and
-    // permanently lose the worker's durable notes from the shared palace. Register
-    // it (its worktree path is now absent) so the sweep's path-gone branch reclaims
-    // the scratch after a window — same throttled path the preserved case uses.
-    preservedWorktrees.set(wtPath, {
-      workerId: worker.workerId, wtPath, origCwd, baseBranch: worker.baseBranch,
-      scratchDir: workerScratchDir(worker.workerId), slack: worker.slack, preservedAt: Date.now()
-    });
+    const work = await worktreeHasUnintegratedWork(wtPath, worker.baseBranch, origCwd);
+    if (!work.keep) return;
+    console.warn(`[worker] keeping worktree with work in it: ${wtPath} (${work.detail})`);
+    informGod(
+      `[worker worktree preserved] ${worker.workerId}`,
+      `Ephemeral worker ${worker.workerId} ended and its worktree holds work, so it stays (you are the sole integrator).\n`
+      + `Worktree: ${wtPath}\nBranch: ${work.branch}\nState: ${work.detail}\n`
+      + (reclaim
+        ? `Review/merge it. It is reclaimed automatically only once it holds nothing and its work is in ${worker.baseBranch}.`
+        : `Review/merge it. It stays until the person deletes it in the Workers tab.`),
+      worker.slack
+    );
   } catch (e) {
     console.error('[worker] finalizeWorkerWorktree threw (worktree left in place):', e);
   }
@@ -937,7 +1024,9 @@ ptyManager.setExitHandler((id, exitCode, info) => {
   // clean one), so this adds no noise to a normal archive.
   try {
     const dyingAgent = ptyToAgent.get(id);
-    if (dyingAgent) {
+    if (dyingAgent && control.holdReason(dyingAgent) === 'halted') {
+      huddle?.noteExit(dyingAgent, { exitCode: 0 }); // ended by the operator, not a crash
+    } else if (dyingAgent) {
       hive.recordAgentExit(dyingAgent, {
         exitCode,
         signal: info?.signal,
@@ -1522,6 +1611,56 @@ function godActionableInboxCount(): number {
 function reengageGod(digest: string): void {
   if (!hive.enabled()) return;
   hive.send({ to: 'god', act: 'request', subject: 'Heartbeat', body: digest }, 'heartbeat');
+}
+
+/** What appeared in an agent's folders: in its terminal, in the log and as one notice. */
+function tellOfFindings(found: Finding[]): void {
+  for (const f of found) {
+    hive.appendLog({ kind: 'project-guard', agentId: f.agentId, outcome: f.outcome, what: f.kind, name: f.name, path: f.path });
+    ptyManager.announce(f.session, f.outcome === 'set-aside'
+      ? `Set aside: ${f.name} at ${f.path} appeared while this agent was working and could run a program. See "Set aside" to keep it.`
+      : f.outcome === 'changed' ? `Check this: ${f.name} at ${f.path} changed and can run a program. It was left as it is.`
+        : `Could not set aside ${f.name} at ${f.path}, which can run a program: ${f.error}`);
+  }
+  const set = found.filter((f) => f.outcome === 'set-aside').length;
+  const name = hive.enabled() ? hive.registry().agents[found[0].agentId]?.name ?? found[0].agentId : found[0].agentId;
+  breakerToast(set ? 'A program was set aside' : 'Check a setting that runs programs',
+    `${name}'s folders: ${found[0].name} at ${found[0].path}${found.length > 1 ? `, and ${found.length - 1} more` : ''}. See "Set aside" in the app.`);
+}
+
+/** An agent's folders hold more than the app can look through. */
+function tellOfUnchecked(agentId: string): void {
+  const notice = 'These folders are too large to check completely: a program this agent leaves deep inside them may not be seen.';
+  hive.appendLog({ kind: 'project-guard', agentId, outcome: 'not-covered' });
+  const pty = ptyForAgent(agentId);
+  if (pty) ptyManager.announce(pty, notice);
+  breakerToast('Not everything could be checked', notice);
+}
+
+/** The hooks folder the person's own global git settings name (read, never run), looked up at most once a minute. */
+let ownHooks: { at: number; value: string | null } | null = null;
+function ownHooksPath(): string | null {
+  if (ownHooks && Date.now() - ownHooks.at < 60_000) return ownHooks.value;
+  const env = gitEnvironment(process.env, false);
+  const asked = spawnSync(gitProgram(env).bin, ['config', '--global', '--get', 'core.hooksPath'], { cwd: parse(homedir()).root, env, encoding: 'utf8', timeout: 5000 });
+  ownHooks = { at: Date.now(), value: asked.status === 0 ? asked.stdout.trim() || null : null };
+  return ownHooks.value;
+}
+
+/** The skills the app copies into agents' folders, by content: not taken for planted settings. */
+let shippedSkillHashes: Set<string> | null = null;
+function shippedSkills(): Set<string> {
+  if (shippedSkillHashes) return shippedSkillHashes;
+  const hashes = new Set<string>();
+  const walk = (dir: string): void => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const p = join(dir, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (e.isFile()) hashes.add(createHash('sha256').update(readFileSync(p)).digest('hex'));
+    }
+  };
+  try { walk(skillsResourceDir()); } catch (e) { console.error('[project-guard] could not read the shipped skills:', e); }
+  return (shippedSkillHashes = hashes);
 }
 
 /** A native toast for breaker constrain/stop, gated on the notifications setting. */
@@ -2814,7 +2953,7 @@ function createWindow(opts: { floor?: boolean } = {}): BrowserWindow {
   win.on('closed', () => {
     allWindows.delete(win);
     // A closed floor must not leave its terminals running headless. (Natural
-    // onExit teardown — archive + worktree cleanup — still runs per PTY.)
+    // onExit teardown — the archive — still runs per PTY; worktrees stay.)
     if (isFloor) { try { ptyManager.killByOwner(wc); } catch { /* best-effort */ } }
     if (mainWindow === win) {
       mainWindow = null;
@@ -2969,7 +3108,11 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
   // Record the spawning window as the PTY's owner so its output routes ONLY back
   // to that floor, then run the shared spawn core.
   const owner = BrowserWindow.fromWebContents(evt.sender)?.webContents ?? null;
-  return spawnAgentCore(opts, owner);
+  const chosen = expandTilde(opts.cwd); // an isolated agent's core moves opts.cwd to its new worktree
+  const res = await spawnAgentCore(opts, owner);
+  // the person started an agent here: a spawn nobody types may use these folders too (security/spawnPolicy.ts)
+  for (const folder of res.ok ? [chosen, res.cwd, res.worktreePath] : []) if (folder) authorizedFolders.add(folder);
+  return res;
 });
 
 /** Core agent-spawn logic — provider inference, the missing-CLI installer
@@ -2989,6 +3132,8 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
   // returned to the caller so the renderer records the same absolute path.
   opts.cwd = expandTilde(opts.cwd);
   if (opts.hive) opts.hive = { ...opts.hive, cwd: expandTilde(opts.hive.cwd) };
+  const holding = control.holdReason(opts.hive?.id ?? opts.id);
+  if (holding) return { ok: false, error: `You ${holding === 'halted' ? 'halted' : 'paused'} this agent. Resume it before starting it again.` };
   // Which CLI is this? Explicit wins; else inferred from the binary
   // (claude/codex/grok/agy). Non-Claude providers skip every Claude-only spawn step
   // below. Persist the resolved provider onto opts (+ hive meta) so the registry
@@ -3076,13 +3221,12 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
   }
   // Git isolation: when requested and the cwd is a real repo, give this agent
   // its own worktree on an `agent/<id>` branch so it can't clobber other agents'
-  // (or the user's) working tree. Best-effort — a failure falls back to the
-  // shared cwd rather than blocking the spawn.
-  // NOTE (tracked, not yet hardened): the restore flow passes isolate:false and
-  // re-enters the existing worktree by cwd, so it never reaches here. But a stale
-  // `isolate:true` recipe spawned against an already-existing worktree path would
-  // make addWorktree below conflict (path/branch exists) and fall back to the base
-  // cwd — reuse-existing-worktree handling here is the follow-up.
+  // (or the user's) working tree. A worktree an earlier run left (kept, with its
+  // work) is never reused here: the new one gets a free folder and branch. The
+  // restore and restart flows pass no isolate and re-enter their worktree by cwd.
+  // Best-effort — a failure falls back to the shared cwd rather than blocking the
+  // spawn, and says so (below).
+  let isolationFailed: string | null = null;
   if (opts.isolate === true && await isRepo(opts.cwd)) {
     try {
       const origCwd = opts.cwd;
@@ -3092,13 +3236,16 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
       // stays under the worktrees root (defends against bare '..' that slugify
       // leaves intact). If it would escape, bail isolation → fall back to cwd.
       const seg = (opts.hive?.id ?? opts.id).replace(/[^A-Za-z0-9._-]/g, '-');
-      const wtPath = join(wtRoot, seg);
-      if (!resolve(wtPath).startsWith(resolve(wtRoot) + sep)) {
+      if (!resolve(wtRoot, seg).startsWith(resolve(wtRoot) + sep)) {
         console.error('[worktree] refusing unsafe worktree path for id:', opts.hive?.id ?? opts.id);
+        isolationFailed = 'unsafe agent id';
       } else {
+        // never an earlier run's folder: what it holds stays as it is
+        const wtPath = freeWorktreePath(join(wtRoot, seg));
         const br = await getBranch(origCwd);
         const baseBranch = 'current' in br && br.current ? br.current : 'main';
-        const wt = await addWorktree(origCwd, wtPath, baseBranch);
+        // the project's own settings come with the copy: they are not planted
+        const wt = await projectGuard.copying(origCwd, wtPath, () => addWorktree(origCwd, wtPath, baseBranch));
         if (wt.ok) {
           opts.cwd = wtPath;
           worktreePaths.set(opts.id, wtPath);
@@ -3107,12 +3254,16 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
           if (!deps.ok) console.error('[worktree] dependency link failed:', deps.error);
         } else {
           console.error('[worktree] addWorktree failed:', wt.error);
+          isolationFailed = wt.error ?? 'git could not add a worktree';
         }
       }
     } catch (e) {
       console.error('[worktree] isolation failed:', e);
+      isolationFailed = e instanceof Error ? e.message : String(e);
     }
   }
+  // started in a worktree an ended worker left (start again, restore, a hire there): it is in use, not left over
+  keepOccupiedWorktree(opts.cwd);
   // Proxy-tier CLIs (qwen/crush) route their LLM traffic through a loopback sidecar
   // whose UPSTREAM is read from the preset's bridge.baseUrlEnv inside hive.ensureAgent.
   // For the local-LLM path, feed the user's configured base URL as that upstream so the
@@ -3158,6 +3309,8 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
       }
     } catch (e) { mcpToken = undefined; console.error('[mcp] capability not minted:', e instanceof Error ? e.message : 'error'); }
   }
+  let prepared = false; // the app's sandbox, checks and settings are in place for this start
+  let setupError: string | undefined;
   if (opts.hive && hive.enabled()) {
     try {
       const inj = await hive.ensureAgent(
@@ -3201,6 +3354,7 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
       );
       opts.args = [...(opts.args ?? []), ...inj.args];
       seedPrompt = inj.seedPrompt;
+      prepared = true;
       // A degraded spawn (proxy bridge never bound) is told to the user the same
       // way breaker escalations are: a native toast, gated on the notifications
       // setting. The hive already logged it and pushed hive:degraded to the floor.
@@ -3209,8 +3363,9 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
       // enterprise knowledge store (both no-ops / empty when their flags are off).
       opts.env = { ...(opts.env ?? {}), ...inj.env, ...memory.env(), ...knowledge.env() };
     } catch (e) {
-      // Hive provisioning is best-effort; never block a spawn on it.
+      // Hive provisioning is best-effort and does not block a spawn, except Codex on macOS, which has no sandbox without it.
       console.error('[hive] ensureAgent failed:', e);
+      setupError = e instanceof Error ? e.message : String(e);
       dropMcpCapability();
     }
   }
@@ -3324,7 +3479,11 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
         console.warn(`[resume] codex session "${sid}" not found in any agent CODEX_HOME - starting fresh`);
         if (typedSid) resumeNotFound = true;
       } else {
-        if (ownerHome !== myHome) opts.env = { ...(opts.env ?? {}), CODEX_HOME: ownerHome };
+        if (ownerHome !== myHome) {
+          // that home holds the session; this agent's sandbox, hooks and project rules go with it
+          copyFileSync(join(myHome!, 'config.toml'), join(ownerHome, 'config.toml'));
+          opts.env = { ...(opts.env ?? {}), CODEX_HOME: ownerHome };
+        }
         const args = opts.args ?? [];
         // Positional order matters: `codex resume [OPTIONS] [SESSION_ID] [PROMPT]`.
         // The hive identity prompt rides in `args` as a POSITIONAL (codex has no
@@ -3343,6 +3502,17 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
       error: 'Existing session could not be resumed; no replacement process was started.',
       ...(resumeNotFound ? { resumeNotFound: true } : {})
     };
+  }
+  // A Claude Code or Codex agent: record what in its folders could run a program, and watch them while it works. Not
+  // started if that cannot be recorded.
+  if (opts.hive && (claudeProvider || codexProvider)) {
+    const watched = hive.watchedFolders(opts.hive.id) ?? { roots: [opts.cwd], ignore: [], writable: [opts.cwd, ...temporaryFolders()] };
+    try { await projectGuard.start(opts.id, opts.hive.id, watched); }
+    catch (e) {
+      console.error('[project-guard] start failed:', e);
+      dropMcpCapability();
+      return { ok: false, error: `${codexProvider ? 'Codex' : 'Claude Code'} was not started: the app could not record what is in its folders (${e instanceof Error ? e.message : String(e)}).` };
+    }
   }
   // Remember which agent owns this PTY so closing the tab can archive it. A
   // live terminal means active — ensureAgent above already cleared `archived`.
@@ -3396,12 +3566,14 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
     }
     // 2) Floor auto-state for pi's bundled extension auto-allow (guardrail #5): it
     //    only auto-approves tool calls when this is '1' (i.e. floor auto mode on).
-    extra.HIVE_AUTO_APPROVE = cfg.autoMode ? '1' : '0';
+    const autoNow = cfg.autoMode && autoModeSupported(provider, process.platform);
+    extra.HIVE_AUTO_APPROVE = autoNow ? '1' : '0';
     // 3) OpenCode's auto-approve + local provider live in its single config-injection
     //    env var, built dynamically so permission:allow is GATED on autoMode (#2).
     if (provider === 'opencode') {
       const oc: Record<string, unknown> = { autoupdate: false };
-      if (cfg.autoMode) oc.permission = { edit: 'allow', bash: 'allow', webfetch: 'allow' };
+      const answer = autoNow ? 'allow' : 'ask';
+      oc.permission = { edit: answer, bash: answer, webfetch: answer };
       const baseUrl = cfg.providerBaseUrls?.opencode;
       if (baseUrl) {
         // Register the model id the user actually selects (the part after 'local/')
@@ -3421,15 +3593,66 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
   // Start/enable the daemon under this agent's isolated CODEX_HOME and connect
   // the TUI to it so the thread is visible in ChatGPT mobile. Best-effort: an
   // unavailable/older Codex install still gets a normal local terminal.
-  if (provider === 'codex' && opts.hive?.id) {
+  if (CODEX_REMOTE_VERIFIED && provider === 'codex' && opts.hive?.id) {
     await enableCodexRemoteForSpawn(opts, opts.hive.id);
   }
+  // An isolation that failed is said in the terminal and the log: the agent works in the project folder itself.
+  const notices: string[] = isolationFailed ? [`Git isolation could not be set up (${isolationFailed.split('\n')[0]}). This agent is working in ${opts.cwd} itself.`] : [];
+  if (isolationFailed && opts.hive) {
+    hive.appendLog({ kind: 'worktree', agentId: opts.hive.id, action: 'isolation-failed', cwd: opts.cwd, error: isolationFailed });
+    breakerToast(`${opts.hive.name} has no worktree of its own`, notices[0]);
+  }
+  // A Codex agent on macOS runs in the app's sandbox or not at all, also when it could not be set up.
+  const codexAgent = opts.hive && provider === 'codex' && process.platform === 'darwin' ? opts.hive.id : null;
+  // The posture every agent starts in, applied to the final command line: automatic mode only where verified, and
+  // nothing that switches the sandbox or the app's checks off (shared/agentPosture.ts).
+  if (opts.hive && !(codexAgent && !prepared)) {
+    const posture = finalizeAgentArgs({
+      provider, args: opts.args ?? [], autoMode: readConfig().autoMode, platform: process.platform, unprepared: !prepared, cwd: opts.cwd,
+      projectReasons: claudeProvider ? claudeProjectExecutables(opts.cwd) : [],
+      appSettings: prepared && claudeProvider ? join(hive.agentRuntimeDir(opts.hive.id), 'settings.json') : undefined,
+      codex: prepared && provider === 'codex' ? hive.codexOverrides(opts.hive.id) : undefined
+    });
+    opts.args = posture.args;
+    opts.env = { ...(opts.env ?? {}), ...posture.env };
+    for (const notice of posture.notices) hive.appendLog({ kind: 'posture', agentId: opts.hive.id, notice });
+    notices.push(...posture.notices);
+    if (posture.notices.length) breakerToast(`${opts.hive.name} started with changes`, posture.notices.join(' '));
+  }
+  if (codexAgent) {
+    const launch = !prepared ? codexNotSetUp(setupError) : await sandboxCodex({
+      helper: codexHelper,
+      resolve: (command) => ptyManager.resolvePath(command),
+      native: nativeCodex,
+      trusted: (codex) => codexSelfTest.check(codex),
+      policy: (id) => hive.codexSandboxInput(id),
+      environment: (env) => ptyManager.environmentFor(env),
+      worktree: linkedWorktree,
+      runtime: codexRuntime,
+      writeHome: (home, ready, cwd) => hive.writeCodexSandboxHome(home, ready, cwd)
+    }, { agentId: codexAgent, command: opts.command, args: opts.args ?? [], env: opts.env ?? {}, autoMode: readConfig().autoMode })
+      .catch((e: Error) => ({ ok: false as const, error: `Codex was not started: ${e.message}` }));
+    if (!launch.ok) {
+      codexRuntime.stop(codexAgent);
+      dropMcpCapability();
+      void projectGuard.end(opts.id).catch(() => { /* nothing ran */ });
+      hive.appendLog({ kind: 'posture', agentId: codexAgent, notice: launch.error });
+      breakerToast(`${opts.hive!.name} was not started`, launch.error);
+      analytics.track('agent_spawn_failed', { provider, reason: 'sandbox' });
+      return { ok: false, error: launch.error };
+    }
+    opts = { ...opts, command: launch.command, args: launch.args, env: launch.env };
+  }
   const res = ptyManager.spawn(opts, owner);
+  if (codexAgent && res.ok) { codexOwner.set(codexAgent, opts.id); codexRuntime.started(codexAgent); }
+  if (codexAgent && !res.ok) codexRuntime.stop(codexAgent);
+  if (res.ok) for (const notice of notices) ptyManager.announce(opts.id, notice);
   if (res.ok && opts.hive?.id) huddle?.noteSpawn(opts.hive.id);
   if (res.ok) analytics.track('agent_spawned', { provider });
   else analytics.track('agent_spawn_failed', { provider, reason: spawnFailReason(res.error) });
   // A process that did not start holds no capability: take the one minted for it back at once.
   if (!res.ok) dropMcpCapability();
+  if (!res.ok) void projectGuard.end(opts.id).catch(() => { /* nothing ran */ });
   syncKeepAwake(); // arm the power-save blocker while ≥1 agent PTY is alive (#18)
   // Hand the resolved worktree path back to the renderer so it can persist it on
   // the agent (only set when isolation actually provisioned a worktree above).
@@ -3458,13 +3681,24 @@ ipcMain.handle('pty:redraw', (_evt, id: string) => {
 ipcMain.handle('pty:kill', (_evt, id: string) => {
   if (typeof id !== 'string') return { ok: false, error: 'invalid id' };
   // Kill the process, then run the shared lifecycle teardown (archive the agent,
-  // remove its isolated worktree, drop the maps). teardownPty is idempotent, so
-  // node-pty firing onExit once the child actually dies is a harmless no-op.
+  // drop the maps; its worktree stays). teardownPty is idempotent, so node-pty
+  // firing onExit once the child actually dies is a harmless no-op.
   const res = ptyManager.kill(id);
   teardownPty(id);
   return res;
 });
 ipcMain.handle('pty:list', () => ptyManager.list());
+
+// A terminal of the person's own in an agent's folder: asked for by the app's window only (see userShell.ts).
+ipcMain.handle('shell:open', (evt, request: unknown) => {
+  if (!fromAppPage(evt)) return FORBIDDEN;
+  return openUserShell({
+    terminals: () => ptyManager.listAll(),
+    agentOf: (ptyId) => ptyToAgent.get(ptyId),
+    recordedFolder: (agentId) => { try { return hive.registry().agents[agentId]?.cwd; } catch { return undefined; } },
+    spawn: (opts) => ptyManager.spawn(opts, evt.sender)
+  }, request);
+});
 
 // ─── IPC: analytics (the ONE renderer-facing seam) ──────────────────────────
 /** Count one human-sent message (TELEMETRY.md → `message_sent`). A COUNT, and
@@ -4142,6 +4376,7 @@ ipcMain.handle('config:changeHome', async (_evt, payload: unknown) => {
   allowQuit = true;
   writeConfig({ harnessHome: newHome });
   try { ptyManager.killAll(); } catch (e) { console.error('[changeHome] killAll:', e); }
+  codexRuntime.stopAll();
   app.relaunch();
   app.exit(0);
   return { ok: true as const }; // unreachable (process exits) — typed for the renderer
@@ -4712,6 +4947,7 @@ function teardownAndQuit(): void {
   try { persist.close(); } catch (e) { console.error('[quit] persist.close:', e); }
   try { hive.stopAllProxyBridges(); } catch (e) { console.error('[quit] stopAllProxyBridges:', e); }
   try { ptyManager.killAll(); } catch (e) { console.error('[quit] killAll:', e); }
+  codexRuntime.stopAll();
   // After the agents are gone: stop any sign-in still waiting, then leave no
   // OAuth token on disk in the clear.
   try { cancelMcpSignIn(); } catch { /* best-effort */ }
@@ -4779,6 +5015,7 @@ ipcMain.handle('app:resetAll', () => {
   try { reflector.stop(); } catch (e) { console.error('[reset] reflector.stop:', e); }
   try { persist.close(); } catch (e) { console.error('[reset] persist.close:', e); }
   try { ptyManager.killAll(); } catch (e) { console.error('[reset] killAll:', e); }
+  codexRuntime.stopAll();
   try { hive.removeExposedCodexData(); } catch (e) { console.error('[reset] removeExposedCodexData:', e); }
   // Erase the hive (Ted's + every agent's memory, inboxes, tasks, board,
   // git history) and the semantic-memory palace. Only these harness-created
@@ -5476,6 +5713,14 @@ registerRealtimeActionIpc({
   },
   spawnAgent: async (opts) => {
     const o = opts as AgentSpawnOptions;
+    // a voice hire follows the same rule as the spawn queue (security/spawnPolicy.ts)
+    const checked = checkUnattendedSpawn({
+      command: o.command, provider: o.provider, cwd: expandTilde(o.cwd),
+      defaultCommand: readConfig().defaultCommand, allows: (folder) => authorizedFolders.allows(folder)
+    });
+    if (!checked.ok) return { ok: false, error: checked.reason };
+    const [program, ...options] = tokenizeCommand(checked.command);
+    Object.assign(o, { command: program, args: options, provider: checked.provider });
     const res = await spawnAgentCore(o, null);
     // The renderer roster is only mutated by renderer-initiated hires (AddAgentModal),
     // so a MAIN-initiated spawn is invisible on the floor until we broadcast it. The
@@ -5565,9 +5810,9 @@ completionWatcher.start();
 // over latency, no fs.watch/dedup needed), spins up a FRESH ISOLATED worker via
 // the shared spawnAgentCore, dispatches the objective through the standard inbox
 // path, then watches each worker for a terminal `act:"done"` (success → release)
-// or excessive idleness (reap). All teardown flows through teardownPty's
-// safety-gate, so a worker's worktree is never auto-removed while it holds
-// unintegrated work. Every terminal failure informs god WITH the Slack coords so
+// or excessive idleness (reap). All teardown flows through teardownPty, which
+// never removes a worktree: only the clean-up does, and only a finished worker's
+// once it holds nothing. Every terminal failure informs god WITH the Slack coords so
 // god closes the Slack loop; the success path is the worker replying in-thread.
 
 /** A spawn-request god drops into HIVE_ROOT/spawn-requests/<id>.json. god authors
@@ -5671,10 +5916,14 @@ function workerDoneAt(workerId: string, spawnedAt: number): number | null {
 async function processSpawnRequest(filePath: string): Promise<void> {
   let raw: SpawnRequest;
   try {
+    // only an ordinary file in the queue is read, and nothing of a file that is not a request is repeated
+    const stat = lstatSync(filePath);
+    if (!stat.isFile() || stat.size > 64 * 1024) throw new Error('not a request file');
     raw = JSON.parse(readFileSync(filePath, 'utf8')) as SpawnRequest;
-  } catch (e) {
-    console.error('[worker] unparseable spawn-request:', filePath, e);
-    informGod('[worker spawn rejected] unparseable request', `Could not parse spawn-request ${basename(filePath)} — ${String(e)}`);
+    if (!raw || typeof raw !== 'object') throw new Error('not a request');
+  } catch {
+    console.error('[worker] unparseable spawn-request:', filePath);
+    informGod('[worker spawn rejected] unparseable request', `Could not read spawn-request ${basename(filePath)}: it must be one plain JSON file of at most 64 KB.`);
     archiveRequest(filePath, '.failed');
     return;
   }
@@ -5702,10 +5951,16 @@ async function processSpawnRequest(filePath: string): Promise<void> {
   // model-flag dedupe). Pure and unit-tested — see workerLaunch.ts for why this
   // translation earned a test.
   const cfgSpawn = readConfig();
+  // Nobody typed this: which program, which options and which folder are the app's rules (security/spawnPolicy.ts).
+  const checked = checkUnattendedSpawn({
+    command: raw.command, provider: raw.provider, model: raw.model, cwd,
+    defaultCommand: cfgSpawn.defaultCommand, allows: (folder) => authorizedFolders.allows(folder)
+  });
+  if (!checked.ok) { fail(checked.reason); return; }
   const launch = buildWorkerLaunch({
-    requestCommand: raw.command,
-    requestProvider: raw.provider,
-    requestModel: raw.model,
+    requestCommand: checked.command,
+    requestProvider: checked.provider,
+    requestModel: checked.model,
     defaultCommand: cfgSpawn.defaultCommand,
     autoMode: !!cfgSpawn.autoMode
   });
@@ -5732,7 +5987,7 @@ async function processSpawnRequest(filePath: string): Promise<void> {
   const meta: AgentMeta = {
     id: workerId,
     name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : `Worker ${reqId.slice(0, 12)}`,
-    provider: raw.provider,
+    provider: checked.provider,
     role: 'worker',
     cwd
   };
@@ -5756,7 +6011,7 @@ async function processSpawnRequest(filePath: string): Promise<void> {
   const spawnOpts: AgentSpawnOptions = {
     id: workerId, cwd, command: bin, cols: 120, rows: 32,
     args: launch.args,
-    hive: meta, isolate, provider: raw.provider, env: brokerEnv
+    hive: meta, isolate, provider: checked.provider, env: brokerEnv
   };
 
   let res: { ok: boolean; error?: string; worktreePath?: string };
@@ -5779,7 +6034,7 @@ async function processSpawnRequest(filePath: string): Promise<void> {
     liveWebContents()?.send('hive:agentSpawned', {
       id: workerId,
       name: meta.name,
-      provider: raw.provider ?? 'claude',
+      provider: checked.provider,
       cwd: res.worktreePath ?? cwd,
       command: launch.command,
       role: meta.role,
@@ -5826,10 +6081,10 @@ const GC_SWEEP_MS = 60_000;
 let lastGcSweepAt = 0;
 let gcSweepRunning = false;
 
-/** Reclaim preserved worker worktrees (+ their scratch dirs) whose work is now
- *  integrated, or whose worktree was already removed by hand. Fail-safe: a worktree
- *  is removed ONLY when `worktreeIsGcSafe` proves it clean AND integrated; any doubt
- *  KEEPS it (never discards un-integrated work — god is the sole integrator). Runs
+/** Reclaim finished workers' worktrees (+ their scratch dirs) that hold nothing and whose
+ *  work is integrated, or whose worktree was already deleted. Fail-safe: a worktree
+ *  is removed ONLY when `worktreeIsGcSafe` proves it; any doubt
+ *  KEEPS it (never discards work — god is the sole integrator). Runs
  *  inside the worker tick, throttled to GC_SWEEP_MS, and is a no-op when nothing is
  *  preserved (the common case → zero cost). */
 async function gcPreservedWorktrees(): Promise<void> {
@@ -5840,10 +6095,15 @@ async function gcPreservedWorktrees(): Promise<void> {
       // A worker id that is live again (reqId reuse) → never GC its worktree or
       // scratch out from under the new run; leave the stale entry for a later sweep.
       if (liveWorkers.has(e.workerId)) continue;
+      // Only a finished worker's worktree is ever reclaimed; the others wait for the person.
+      if (!e.reclaim) { if (!existsSync(e.wtPath)) preservedWorktrees.delete(key); continue; }
+      if (terminalIn(e.wtPath)) continue; // never under a running terminal
       // (a) Worktree already gone (removed at clean teardown, or god removed it by
       //     hand per the preserve note) → just reclaim the scratch dir + drop tracking.
+      // The scratch dir is the agent's, shared by every run under that name: it goes only with the last of them.
+      const lastOfItsName = ![...preservedWorktrees.values()].some((o) => o !== e && o.workerId === e.workerId);
       if (!existsSync(e.wtPath)) {
-        removeWorkerScratch(e.workerId);
+        if (lastOfItsName) removeWorkerScratch(e.workerId);
         preservedWorktrees.delete(key);
         console.log(`[worker gc] ${e.workerId}: worktree already gone — reclaimed scratch`);
         continue;
@@ -5855,14 +6115,15 @@ async function gcPreservedWorktrees(): Promise<void> {
       try { safe = await worktreeIsGcSafe(e.wtPath, e.baseBranch); }
       catch (err) { console.error('[worker gc] gc-safe check threw (keeping):', err); continue; }
       if (!safe.gc) continue; // keep — fail-safe
-      const r = await removeWorktree(e.origCwd, e.wtPath);
+      // without force: git refuses if a changed or new file appeared since the check
+      const r = await removeWorktree(e.origCwd, e.wtPath, false);
       if (!r.ok) { console.error(`[worker gc] removeWorktree failed (keeping ${e.workerId}):`, r.error); continue; }
-      removeWorkerScratch(e.workerId);
+      if (lastOfItsName) removeWorkerScratch(e.workerId);
       preservedWorktrees.delete(key);
       console.log(`[worker gc] reclaimed ${e.workerId} (${safe.detail})`);
       informGod(
         `[worker worktree reclaimed] ${e.workerId}`,
-        `The preserved worktree for ${e.workerId} is now integrated (${safe.detail}), so it and its scratch dir were garbage-collected.\nWorktree: ${e.wtPath}`,
+        `The worktree of finished worker ${e.workerId} held nothing more (${safe.detail}), so it was garbage-collected${lastOfItsName ? ' with its scratch dir' : ''}. Its branch stays.\nWorktree: ${e.wtPath}`,
         e.slack
       );
     }
@@ -5900,6 +6161,7 @@ async function ephemeralWorkerTick(): Promise<void> {
       if (doneAt !== null) {
         // Success: the worker already replied in-thread; just release it.
         rec.releasing = true;
+        rec.finished = true;
         console.log(`[worker] ${workerId} signaled done — releasing`);
         // Its mailbox is finished with too. Workers seldom file their own work
         // order before signaling done, and the id is reused on every re-hire of
@@ -5937,7 +6199,7 @@ async function ephemeralWorkerTick(): Promise<void> {
         continue;
       }
       // Token-cap reap (default-off plumbing). An effective cap > 0 → reap when the
-      // worker's cumulative token use exceeds it; its committed work is preserved.
+      // worker's cumulative token use exceeds it; its worktree is kept.
       const tokenCap = (rec.tokenCap && rec.tokenCap > 0) ? rec.tokenCap : defaultTokenCap;
       if (tokenCap > 0) {
         const used = workerTokensUsed(workerId);
@@ -5946,7 +6208,7 @@ async function ephemeralWorkerTick(): Promise<void> {
           console.warn(`[worker] reaping ${workerId} — token cap (${used.toLocaleString()} > ${tokenCap.toLocaleString()})`);
           informGod(
             `[worker reaped — token cap] ${workerId}`,
-            `Worker ${workerId} used ${used.toLocaleString()} tokens (> its cap of ${tokenCap.toLocaleString()}) and was reaped. Any committed work on its branch is preserved for you.`,
+            `Worker ${workerId} used ${used.toLocaleString()} tokens (> its cap of ${tokenCap.toLocaleString()}) and was reaped. Its worktree and branch are kept, uncommitted work included.`,
             rec.slack
           );
           ptyManager.kill(workerId);
@@ -5954,6 +6216,7 @@ async function ephemeralWorkerTick(): Promise<void> {
           continue;
         }
       }
+      if (isHeld(workerId)) continue; // paused on purpose: quiet is expected
       const idleMs = ptyManager.idleFor(workerId);
       if (idleMs === undefined) continue; // PTY already gone; teardownPty cleans up
       if (idleMs > idleTimeoutMs) {
@@ -5961,7 +6224,7 @@ async function ephemeralWorkerTick(): Promise<void> {
         console.warn(`[worker] reaping idle ${workerId} (${Math.round(idleMs / 60000)}min idle)`);
         informGod(
           `[worker reaped — idle] ${workerId}`,
-          `Worker ${workerId} produced no output for ${Math.round(idleMs / 60000)} min (> the ${Math.round(idleTimeoutMs / 60000)} min cap) and never signaled done, so it was reaped. Any committed work on its branch is preserved for you.`,
+          `Worker ${workerId} produced no output for ${Math.round(idleMs / 60000)} min (> the ${Math.round(idleTimeoutMs / 60000)} min cap) and never signaled done, so it was reaped. Its worktree and branch are kept, uncommitted work included.`,
           rec.slack
         );
         ptyManager.kill(workerId);
@@ -5982,7 +6245,8 @@ async function ephemeralWorkerTick(): Promise<void> {
     //     Declining also means declining to CONSUME. A request dropped in while
     //     this is off stays in the queue and runs when it is turned on, rather
     //     than being eaten and failed for a reason god never asked about.
-    const dir = readConfig().orchestratorMaySpawn ? spawnRequestsDir() : null;
+    const god = hive.registry().godId;
+    const dir = readConfig().orchestratorMaySpawn && !(god && isHeld(god)) ? spawnRequestsDir() : null;
     if (dir && existsSync(dir)) {
       let files: string[] = [];
       try { files = readdirSync(dir).filter(f => f.endsWith('.json')).sort(); } catch { /* dir vanished */ }
@@ -6071,8 +6335,7 @@ ipcMain.handle('workers:list', (): { live: WorkerSnapshot[]; preserved: Preserve
 });
 
 /** Manually stop a live ephemeral worker. Mirrors the done-release path: mark
- *  releasing, then kill + teardownPty runs the SAFETY-GATED worktree teardown
- *  (committed work is preserved, never force-discarded). Idempotent. teardownPty
+ *  releasing, then kill + teardownPty (its worktree stays). Idempotent. teardownPty
  *  is called explicitly (D10) rather than left to the PTY's natural exit: kill()
  *  frees the manager's id slot synchronously, so by the time the process's real
  *  exit arrives the exit-handler's stale-id guard already misreads it as a
@@ -6088,6 +6351,52 @@ ipcMain.handle('workers:stop', (_evt, workerId: string): { ok: boolean; error?: 
   try { ptyManager.kill(workerId); } catch (e) { return { ok: false, error: String(e) }; }
   teardownPty(workerId);
   return { ok: true };
+});
+
+// ─── IPC: agent worktrees (Workers tab) — looked at, and deleted only because the person asks ───────────────
+const agentWorktreeRoot = (): string | null => { const home = readConfig().harnessHome; return home ? join(home, 'worktrees') : null; };
+/** The agent that ran there last, as the hive records it. */
+function worktreeOwner(tree: string): { id: string; name: string } | null {
+  const agents = hive.enabled() ? Object.entries(hive.registry().agents) : [];
+  const found = agents.find(([, a]) => !!a.cwd && isWithin(real(a.cwd), real(tree)));
+  return found ? { id: found[0], name: found[1].name || found[0] } : null;
+}
+ipcMain.handle('worktrees:list', async (evt) => {
+  if (!fromAppPage(evt)) return FORBIDDEN;
+  const root = agentWorktreeRoot();
+  const worktrees = root ? await listAgentWorktrees(root) : [];
+  return { ok: true as const, worktrees: worktrees.map((w: AgentWorktree) => ({ ...w, inUse: terminalIn(w.path), owner: worktreeOwner(w.path) })) };
+});
+ipcMain.handle('worktrees:delete', async (evt, request: unknown) => {
+  if (!fromAppPage(evt)) return FORBIDDEN;
+  const r = (request ?? {}) as { path?: unknown; fingerprint?: unknown; discard?: unknown };
+  const root = agentWorktreeRoot();
+  if (!root || typeof r.path !== 'string' || typeof r.fingerprint !== 'string') return { ok: false as const, error: 'invalid request' };
+  const answer = await deleteAgentWorktree({ root, path: r.path, fingerprint: r.fingerprint, discard: r.discard === true, inUse: terminalIn });
+  if (answer.ok) {
+    preservedWorktrees.forEach((e, key) => { if (!e.reclaim && resolve(e.wtPath) === resolve(r.path as string)) preservedWorktrees.delete(key); });
+    hive.appendLog({ kind: 'worktree', action: 'deleted-by-the-person', path: r.path, discardedWork: r.discard === true });
+  }
+  return answer;
+});
+
+// ─── IPC: what the project guard set aside — read, kept or dismissed by the person only ─────────────────────
+ipcMain.handle('guard:list', (evt) => {
+  if (!fromAppPage(evt)) return FORBIDDEN;
+  const agents = hive.enabled() ? hive.registry().agents : {};
+  return { ok: true as const, items: projectGuard.list().map((f) => ({ ...f, agentName: agents[f.agentId]?.name ?? f.agentId })) };
+});
+ipcMain.handle('guard:keep', async (evt, id: unknown) => {
+  if (!fromAppPage(evt)) return FORBIDDEN;
+  const item = projectGuard.list().find((f) => f.id === id);
+  if (!item) return { ok: false as const, error: 'This is no longer in the list.' };
+  const answer = await projectGuard.keep(item.id);
+  if (answer.ok) hive.appendLog({ kind: 'project-guard', outcome: 'kept-by-the-person', name: item.name, path: item.path });
+  return answer;
+});
+ipcMain.handle('guard:dismiss', (evt, id: unknown) => {
+  if (!fromAppPage(evt)) return FORBIDDEN;
+  return typeof id === 'string' && projectGuard.dismiss(id) ? { ok: true as const } : { ok: false as const, error: 'This is no longer in the list.' };
 });
 
 /** Start every hive-bound background service against the current harnessHome.
@@ -6143,6 +6452,7 @@ function bootstrapHiveServices(): void {
   // finish long after the operator switched the public surface back off, and its
   // reply still belongs in the history.
   if ((readConfig().webhookTriggers ?? []).length > 0) startWebhookDoneObserver();
+  hookServer.setToolBoundary((agentId) => (projectGuard.watching(agentId) ? projectGuard.check(agentId) : undefined));
   hookServer.start();
   // Bind the telemetry collector BEFORE the renderer spawns any agent, then point
   // the hive at it so every subsequent spawn is instrumented. Best-effort — a bind
@@ -6365,6 +6675,8 @@ function onSystemResume(reason: string): void {
 }
 
 app.whenReady().then(() => {
+  control.restoreHeld(loadHeld(heldFile()));
+  for (const agentId of Object.keys(control.heldAgents())) processControl.kill(agentId);
   // F2: any secret still in plaintext in config.json moves into the encrypted store (write,
   // read back, then remove), and from then on config.json is written without them.
   migrateConfigSecretsAtStartup();
@@ -6447,6 +6759,8 @@ app.whenReady().then(() => {
   try { ensureConsentedLocalServers(); } catch (e) { console.error('[mcp] install check failed:', e instanceof Error ? e.message : 'error'); }
   // Bootstrap the hive (if harnessHome is configured) and start the message router.
   bootstrapHiveServices();
+  // What an agent of an earlier run left, if the app ended before it could look.
+  void projectGuard.recover().catch((e) => console.error('[project-guard] recover failed:', e));
   // Survive sleep/lock. macOS freezes libuv timers during true system sleep, so a
   // locked/idle/slept Mac stops firing schedules and can wedge PTYs. On wake we
   // re-arm the scheduler (catching up missed missions ONCE) + beats + keep-awake,
@@ -6487,6 +6801,11 @@ app.whenReady().then(() => {
 
 // before-quit covers Cmd-Q / dock-quit; the per-window close handler covers
 // the red close button. Both routes hit the same warning UX.
+// A window that loads again no longer shows the shells it opened: they end with the page that had them.
+app.on('web-contents-created', (_event, contents) => {
+  contents.on('did-navigate', () => ptyManager.killUserShells(contents));
+});
+
 app.on('before-quit', (e) => {
   if (allowQuit) return;
   const count = ptyManager.list().length;
@@ -6540,6 +6859,7 @@ app.on('will-quit', (e) => {
   if (analyticsFlushed) return;
   analyticsFlushed = true;
   e.preventDefault();
+  for (const agentId of processControl.frozenAgents()) processControl.kill(agentId); // a frozen process would stay forever
   // The in-app OAuth engine: stop new refreshes, let one on the wire finish (bounded), then
   // drop every token held in memory.
   try { oauthController.beginShutdown(); } catch { /* best-effort */ }
@@ -6547,6 +6867,8 @@ app.on('will-quit', (e) => {
   Promise.all([
     // exactly the bound the analytics flush always had: a hung network cannot wedge the quit…
     Promise.race([analytics.endSession(), new Promise<void>((r) => setTimeout(r, 1200))]),
+    // a last look at the folders of Codex agents still open (one that cannot finish is looked at again at next start)
+    Promise.race([projectGuard.quit().then(() => undefined), new Promise<void>((r) => setTimeout(r, 4000))]),
     // …and a refresh on the wire gets its own, separate moment (nothing waits when there is none)
     oauthController.drain(1500),
     connections.drain(1500)

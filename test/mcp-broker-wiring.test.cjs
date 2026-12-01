@@ -18,7 +18,7 @@ const { HiveManager, brokerServerEntry } = loadTs('src/main/hive.ts');
 const cap = () => randomBytes(32).toString('base64url');
 /** The servers an agent was given. No config file at all is the stricter form of "none". */
 const serversOf = (home) => {
-  const p = path.join(home, 'hive/agents/a1/mcp-config.json');
+  const p = new HiveManager(() => home).mcpConfigPath('a1');
   return fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')).mcpServers : {};
 };
 const URL_OF = (id, port = 41234) => `http://127.0.0.1:${port}/m/${id}`;
@@ -28,7 +28,8 @@ function tmpHome(t) {
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   return home;
 }
-const agentDir = (home, id = 'a1') => path.join(home, 'hive', 'agents', id);
+/** Where the app keeps one agent's CLI settings and tool config: outside the hive, where agents cannot write. */
+const agentDir = (home, id = 'a1') => new HiveManager(() => home).agentRuntimeDir(id);
 const readJson = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
 const CONSENT = { gmail: { enabled: true }, slack: { enabled: true } };
 
@@ -176,7 +177,7 @@ test('an agent may not read another agent\'s MCP config: it holds that agent\'s 
   const f = (id) => path.join(agentDir(home, id), 'mcp-config.json');
   assert.ok(denied.includes(f('a1')), 'its own');
   assert.ok(denied.includes(f('a2')), 'an existing neighbour\'s, named for the sandbox');
-  const pattern = path.join(home, 'hive', 'agents', '*', 'mcp-config.json');
+  const pattern = path.join(new HiveManager(() => home).runtimeRoot(), 'agents', '*', 'mcp-config.json');
   assert.ok(denied.includes(pattern), 'and a pattern for the neighbours that do not exist yet');
   assert.ok(settings.permissions.deny.includes(`Read(/${pattern})`), 'which the file tools\' rules carry too');
   assert.ok(settings.permissions.deny.includes(`Read(/${f('a2')})`));

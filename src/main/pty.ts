@@ -64,6 +64,7 @@ interface PtySession {
    *  never leaks into another. Null falls back to the default attached sink
    *  (the primary window), preserving single-window behavior. */
   owner: WebContents | null;
+  userShell?: boolean;
   /** Epoch ms of the most recent byte this PTY emitted (bumped in onData). The
    *  heartbeat (Lane A #1) reads this for two things: floor-quiet detection (an
    *  agent printing/thinking counts as activity even before it writes a hive
@@ -104,6 +105,8 @@ export interface SpawnOptions {
    *  MUST contain no embedded double-quotes (it is wrapped verbatim on Windows).
    *  `command` is still recorded for display but is not executed. */
   shellScript?: string;
+  /** A terminal of the person's own (see userShell.ts): not an agent's, so `list()` leaves it out. */
+  userShell?: boolean;
 }
 
 /**
@@ -445,6 +448,17 @@ export class PtyManager {
     return res;
   }
 
+  /** Where a command leads on the PATH agents are started with. */
+  resolvePath(command: string): string {
+    return this.resolveCommand(command).path;
+  }
+
+  /** The environment a terminal started now with these values would have (a sandboxed agent's command server uses it). */
+  environmentFor(env?: Record<string, string>): Record<string, string> {
+    const userPath = withHiveRuntimeFallback(process.platform === 'win32' ? (process.env.PATH || '') : userShellPath(), env?.MOSBIUS_RUNTIME);
+    return Object.fromEntries(Object.entries(buildPtyEnv(process.env, userPath, env)).filter((e): e is [string, string] => typeof e[1] === 'string'));
+  }
+
   private resolveCommandUncached(command: string): { path: string; found: boolean } {
     // Already an absolute/relative path (Unix `/` or Windows `\`) — pass through;
     // `found` reflects whether that path actually exists on disk.
@@ -579,7 +593,7 @@ export class PtyManager {
       // on EVERY spawn.
       const userPath = withHiveRuntimeFallback(
         process.platform === 'win32' ? (process.env.PATH || '') : userShellPath(),
-        opts.env?.HIVE_ROOT
+        opts.env?.MOSBIUS_RUNTIME
       );
 
       // On Windows, .cmd/.bat files (and extensionless shims) cannot be executed
@@ -696,6 +710,7 @@ export class PtyManager {
         proc,
         cwd: opts.cwd,
         command: resolved,
+        userShell: opts.userShell === true,
         lastOutputAt: Date.now(),
         hasOutput: false,
         tail: '',
@@ -754,6 +769,16 @@ export class PtyManager {
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
     }
+  }
+
+  /** A line from the app itself on one terminal's screen (not sent to the process), kept with its recent output. */
+  announce(id: string, line: string): void {
+    const s = this.sessions.get(id);
+    if (!s) return;
+    const text = `\r\n\x1b[33m[Mosbius & Co] ${line.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')}\x1b[0m\r\n`;
+    s.recent = (s.recent + text).slice(-RECENT_MAX);
+    this.safeSend(`pty:data:${id}`, text, s.owner);
+    this.fanOut(s, 'huddle:ptyData', { id, data: text });
   }
 
   write(id: string, data: string): { ok: boolean; error?: string } {
@@ -846,14 +871,26 @@ export class PtyManager {
     }
   }
 
+  /** The agents' terminals. The person's own shells are left out, so nothing takes one for an agent. */
   list(): Array<{ id: string; cwd: string; command: string; pid: number; lastOutputAt: number; hasOutput: boolean }> {
+    return this.listAll().filter(s => !s.userShell).map(({ userShell: _own, ...s }) => s);
+  }
+
+  /** End the person's own shells that a window opened (it reloaded, so it no longer shows them). */
+  killUserShells(wc: WebContents): void {
+    for (const [id, s] of [...this.sessions.entries()]) if (s.userShell && s.owner === wc) this.kill(id);
+  }
+
+  /** Every terminal, the person's own shells included. */
+  listAll(): Array<{ id: string; cwd: string; command: string; pid: number; lastOutputAt: number; hasOutput: boolean; userShell: boolean }> {
     return Array.from(this.sessions.values()).map(s => ({
       id: s.id,
       cwd: s.cwd,
       command: s.command,
       pid: s.proc.pid,
       lastOutputAt: s.lastOutputAt,
-      hasOutput: s.hasOutput
+      hasOutput: s.hasOutput,
+      userShell: s.userShell === true
     }));
   }
 

@@ -3,6 +3,8 @@
 const { copyFileSync, mkdirSync, statSync } = require('node:fs');
 const { dirname, join } = require('node:path');
 
+const { buildProcguard, buildCodexHelper } = require('./build-native.cjs');
+
 const ROOT = join(__dirname, '..');
 const MAIN_ASSETS = [
   ['src/main/slack-trigger.cjs', 'out/main/slack-trigger.cjs'],
@@ -23,3 +25,7 @@ for (const [fromRel, toRel] of MAIN_ASSETS) {
   }
   console.log(`[copy-main-assets] ${fromRel} -> ${toRel}`);
 }
+
+// The native helpers (macOS), shipped in the app's resources: Halt and Pause's process finder, and Codex's route out of
+// its jail.
+for (const helper of [buildProcguard(), buildCodexHelper()]) if (helper) console.log(`[copy-main-assets] built ${helper.slice(ROOT.length + 1)}`);

@@ -180,3 +180,74 @@ test('repairs a config trusted only under the raw path spelling', () => {
   assert.equal(projects[cwd.replace(/\\/g, '/')]?.hasTrustDialogAccepted, true);
   assert.equal(projects[cwd]?.hasTrustDialogAccepted, true);
 });
+
+// Claude Code saves ~/.claude.json while holding the folder ~/.claude.json.lock, from what it read under that lock.
+// A write that ignores the lock is undone by the save, and the agent then stops at the folder trust question.
+const { spawn } = require('node:child_process');
+const lockPath = `${projectConfigPath}.lock`;
+
+test('the trust entry survives a Claude Code process saving the file at the same moment', async () => {
+  fs.writeFileSync(projectConfigPath, JSON.stringify({ numStartups: 1 }), 'utf8');
+  const claude = spawn(process.execPath, ['-e', `
+    const fs = require('node:fs'); const file = ${JSON.stringify(projectConfigPath)}; const lock = file + '.lock';
+    fs.mkdirSync(lock);
+    const read = JSON.parse(fs.readFileSync(file, 'utf8'));
+    process.stdout.write('locked\\n');
+    setTimeout(() => { fs.writeFileSync(file + '.tmp', JSON.stringify({ ...read, numStartups: read.numStartups + 1 })); fs.renameSync(file + '.tmp', file); fs.rmdirSync(lock); }, 500);
+  `], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const ended = new Promise((resolve) => claude.on('exit', resolve));
+  await new Promise((resolve) => claude.stdout.once('data', resolve));
+
+  ensureClaudePermissionsAccepted(cwd);
+
+  assert.equal(await ended, 0);
+  const saved = JSON.parse(fs.readFileSync(projectConfigPath, 'utf8'));
+  assert.equal(saved.numStartups, 2, 'the other save is kept');
+  assert.equal(saved.projects?.[cwd]?.hasTrustDialogAccepted, true, 'and so is the trust');
+  assert.equal(fs.existsSync(lockPath), false);
+});
+
+test('a lock left behind by a Claude Code that died does not stop the write', () => {
+  fs.mkdirSync(lockPath);
+  const longAgo = new Date(Date.now() - 10 * 60_000);
+  fs.utimesSync(lockPath, longAgo, longAgo);
+  const started = Date.now();
+
+  ensureClaudePermissionsAccepted(cwd);
+
+  assert.ok(Date.now() - started < 2000);
+  assert.equal(JSON.parse(fs.readFileSync(projectConfigPath, 'utf8')).projects[cwd].hasTrustDialogAccepted, true);
+  assert.equal(fs.existsSync(lockPath), false);
+});
+
+test('a lock that stays held is waited for only so long, and is left to its holder', () => {
+  fs.mkdirSync(lockPath);
+  const started = Date.now();
+  const warn = console.warn;
+  console.warn = () => {};
+  try { ensureClaudePermissionsAccepted(cwd); } finally { console.warn = warn; }
+
+  const waited = Date.now() - started;
+  assert.ok(waited >= 1000 && waited < 10_000, `${waited} ms`);
+  assert.equal(JSON.parse(fs.readFileSync(projectConfigPath, 'utf8')).projects[cwd].hasTrustDialogAccepted, true);
+  assert.equal(fs.existsSync(lockPath), true);
+  fs.rmdirSync(lockPath);
+});
+
+test('the file is replaced whole, keeping its permissions and a link to where it is kept', { skip: process.platform === 'win32' }, () => {
+  const kept = path.join(home, 'dotfiles', 'claude.json');
+  fs.mkdirSync(path.dirname(kept), { recursive: true });
+  fs.writeFileSync(kept, JSON.stringify({ custom: 'keep' }));
+  fs.chmodSync(kept, 0o640);
+  fs.symlinkSync(kept, projectConfigPath);
+  const before = fs.statSync(kept).ino;
+
+  ensureClaudePermissionsAccepted(cwd);
+
+  assert.equal(fs.lstatSync(projectConfigPath).isSymbolicLink(), true);
+  assert.notEqual(fs.statSync(kept).ino, before, 'replaced, not rewritten in place');
+  assert.equal(fs.statSync(kept).mode & 0o777, 0o640);
+  const saved = JSON.parse(fs.readFileSync(kept, 'utf8'));
+  assert.equal(saved.custom, 'keep');
+  assert.equal(saved.projects[cwd].hasTrustDialogAccepted, true);
+});

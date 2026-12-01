@@ -10,6 +10,7 @@ import { MessageQueueComposer } from './MessageQueueComposer';
 import { CommandCenterPanel } from './CommandCenterPanel';
 import { disposeTerminal } from './terminalPool';
 import { SidebarTabs } from './SidebarTabs';
+import { AddShellButton, AgentTerminals } from './AgentTerminals';
 import { ThreadsPanel } from './ThreadsPanel';
 import { ToolWaterfall } from './ToolWaterfall';
 import { AgentControlStrip } from './AgentControlStrip';
@@ -234,17 +235,23 @@ export function AgentDetailPanel({ agent }: AgentDetailPanelProps) {
       {isReal && <AgentControlStrip agentId={agent.id} />}
 
       {/* Tabs */}
-      <SidebarTabs current={sidebarTab} accent={agent.accent} onChange={setSidebarTab} />
+      <SidebarTabs
+        current={sidebarTab}
+        accent={agent.accent}
+        onChange={setSidebarTab}
+        afterTerminal={<AddShellButton agent={agent} onOpen={() => setSidebarTab('terminal')} />}
+      />
 
       {/* Active tab body — fills remaining space */}
       <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
         {sidebarTab === 'terminal' && (
-          isReal && agent.ptyId ? (
-            isFullscreenedHere ? (
-              <EmptyTab title={t('agentDetail.inFullscreen')}>
-                {t('agentDetail.fullscreenDesc')}
-              </EmptyTab>
-            ) : (
+          isFullscreenedHere ? (
+            <EmptyTab title={t('agentDetail.inFullscreen')}>
+              {t('agentDetail.fullscreenDesc')}
+            </EmptyTab>
+          ) : (
+          <AgentTerminals agent={agent}>
+          {isReal && agent.ptyId ? (
             <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
               <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
                 <PtyTerminalView
@@ -265,11 +272,12 @@ export function AgentDetailPanel({ agent }: AgentDetailPanelProps) {
               </div>
               <MessageQueueComposer agent={agent} />
             </div>
-            )
           ) : (
             <EmptyTab title={t('agentDetail.noPty')}>
               {t('agentDetail.noPtyDesc')}
             </EmptyTab>
+          )}
+          </AgentTerminals>
           )
         )}
 

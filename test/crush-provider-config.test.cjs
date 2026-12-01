@@ -51,7 +51,7 @@ test('crush provider points CRUSH_GLOBAL_CONFIG at the agent directory', async (
     cwd: home
   });
 
-  const agentDir = path.join(home, 'hive', 'agents', 'crush-1');
+  const agentDir = hive.agentRuntimeDir('crush-1');   // the app's config for the agent, outside the hive
   if (!proxyBridgeBound(injection, agentDir)) return;
   assert.equal(injection.env.CRUSH_GLOBAL_CONFIG, agentDir);
   assert.equal(injection.env.CRUSH_GLOBAL_DATA, path.join(agentDir, '.crush-data'));

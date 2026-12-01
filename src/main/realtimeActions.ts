@@ -660,7 +660,8 @@ function proposeDestructive(deps: RealtimeActionDeps, verb: string, a: Record<st
       needsConfirm: true,
       // Spawn/hire is gated behind a verbal echo-back confirm. No cost is quoted —
       // the orchestrator persona does not surface money to the user.
-      spoken: `You want to hire a new ${provider} agent${role ? ` as ${role}` : ''}, named ${name}. To hire, say "confirm" or "spawn". Say "cancel" to stop.`
+      // a command other than the CLI's own is said out loud, so what is confirmed is what starts
+      spoken: `You want to hire a new ${provider} agent${role ? ` as ${role}` : ''}, named ${name}${command !== (PROVIDER_COMMAND[provider] || 'claude') ? `, started with "${command}"` : ''}. To hire, say "confirm" or "spawn". Say "cancel" to stop.`
     };
   }
 

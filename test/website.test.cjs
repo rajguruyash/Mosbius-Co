@@ -171,7 +171,7 @@ test('engineering detail stays out of the public page, its scripts and the READM
 test('README.md is the product README: its sections in order, each link real, the technical documents linked', () => {
   const readme = read('README.md');
   const headings = readme.split('\n').filter((l) => /^## /.test(l)).map((l) => l.slice(3));
-  assert.deepEqual(headings, ['Features', 'The seven locations', 'Agent Huddle', 'Coding agents', 'Integrations and the MCP ecosystem', 'Skills', 'Agent access and permissions', 'Installation and downloads', 'Quick start', 'Feature previews', 'Technology', 'Documentation', 'Licence and credits']);
+  assert.deepEqual(headings, ['Features', 'The seven locations', 'See it in motion', 'Agent Huddle', 'Coding agents', 'Integrations and the MCP ecosystem', 'Skills', 'Agent access and permissions', 'Installation and downloads', 'Quick start', 'Feature previews', 'Technology', 'Documentation', 'Licence and credits']);
   for (const doc of ['INTEGRATIONS.md', 'SKILLS.md', 'SECURITY_REPORT.md', 'MCP_BROKER_DESIGN.md', 'DEVELOPMENT.md', 'MOSBIUS_PLATFORM_ROADMAP.md', 'CHANGELOG.md']) {
     assert.ok(readme.includes(`](${doc})`), `README.md links to ${doc}`);
     assert.ok(fs.existsSync(path.join(ROOT, doc)));

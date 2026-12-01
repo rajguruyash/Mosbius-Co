@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { PixelPanel } from './PixelPanel';
 import { PixelBadge } from './PixelBadge';
 import { PixelButton } from './PixelButton';
 import { SpritePortrait } from './SpritePortrait';
 import { PtyTerminalView } from './PtyTerminalView';
+import { AddShellButton, AgentTerminals } from './AgentTerminals';
 import { MessageQueueComposer } from './MessageQueueComposer';
 import { TasksKanban } from './TasksKanban';
 import { AskMeTab } from './AskMeTab';
@@ -38,6 +39,7 @@ import { canReceiveInbox } from '@shared/agentProvider';
 import { isComposingKey } from '@shared/imeGuard';
 import { useRtl } from '@/i18n/useDirection';
 import { restartAgentSession } from '@/agents/restartAgent';
+import { startArchivedAgent } from '@/hooks/useRestoreTeam';
 
 /** Ted's control surface. Shown instead of the plain terminal/files panel
  *  when the god agent is selected: terminal + queue, the floor roster (with
@@ -262,8 +264,8 @@ export function CommandCenterPanel({ agent, fullscreen = false }: { agent: Agent
         borderBottom: '1px solid var(--cth-ink-700)', flexShrink: 0
       }}>
         {visibleTabs.map((tabDef) => (
+          <Fragment key={tabDef.key}>
           <button
-            key={tabDef.key}
             onClick={() => setTab(tabDef.key)}
             style={{
               whiteSpace: 'nowrap',
@@ -287,6 +289,10 @@ export function CommandCenterPanel({ agent, fullscreen = false }: { agent: Agent
           >
             <Icon name={tabDef.icon} /> {t(tabDef.labelKey)}
           </button>
+          {tabDef.key === 'terminal' && (
+            <AddShellButton agent={agent} onOpen={() => setTab('terminal')} style={{ boxShadow: 'inset 0 0 0 1px var(--cth-ink-100)', background: 'var(--cth-cream-200)' }} />
+          )}
+          </Fragment>
         ))}
       </div>
 
@@ -295,7 +301,9 @@ export function CommandCenterPanel({ agent, fullscreen = false }: { agent: Agent
         {tab === 'terminal' && (
           isFullscreenedHere ? (
             <Centered>{t('commandCenter.terminalFullscreen')}</Centered>
-          ) : agent.ptyId ? (
+          ) : (
+          <AgentTerminals agent={agent}>
+          {agent.ptyId ? (
             <>
               <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
                 <PtyTerminalView
@@ -318,6 +326,8 @@ export function CommandCenterPanel({ agent, fullscreen = false }: { agent: Agent
             </>
           ) : (
             <Centered>{t('commandCenter.noTerminal', { name: agent.name })}</Centered>
+          )}
+          </AgentTerminals>
           )
         )}
         {tab === 'floor' && <FloorTab seed={dispatchSeed} />}
@@ -911,7 +921,22 @@ function ArchivedSection() {
   const archivedAgents = useStore((s) => s.archivedAgents);
   const removeArchivedAgent = useStore((s) => s.removeArchivedAgent);
   const [open, setOpen] = useState(false);
+  const [starting, setStarting] = useState<string | null>(null);
+  const [failed, setFailed] = useState<Record<string, string>>({});
   if (archivedAgents.length === 0) return null;
+  // back on the floor in the folder it worked in (its worktree is still there), continuing its conversation
+  const startAgain = async (a: Agent) => {
+    setStarting(a.id);
+    setFailed((f) => ({ ...f, [a.id]: '' }));
+    try {
+      const why = await startArchivedAgent(a, await window.cth.getConfig());
+      if (why) setFailed((f) => ({ ...f, [a.id]: why }));
+    } catch (e) {
+      setFailed((f) => ({ ...f, [a.id]: e instanceof Error ? e.message : String(e) }));
+    } finally {
+      setStarting(null);
+    }
+  };
   return (
     <Section title={t('commandCenter.archived', { count: archivedAgents.length })}>
       <button
@@ -939,8 +964,14 @@ function ArchivedSection() {
           </div>
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 12, color: 'var(--cth-ink-700)' }}>{a.name}</div>
-            <div style={{ fontSize: 11, color: 'var(--cth-ink-500)', wordBreak: 'break-all' }}>{a.cwd}</div>
+            <div style={{ fontSize: 11, color: 'var(--cth-ink-500)', wordBreak: 'break-all' }}>{a.worktreePath ?? a.cwd}</div>
+            {failed[a.id] && <div style={{ fontSize: 11, color: 'var(--cth-coral)', wordBreak: 'break-word' }}>{failed[a.id]}</div>}
           </div>
+          <PixelButton variant="secondary" size="sm" disabled={starting !== null} onClick={() => void startAgain(a)}>
+            <span aria-label={t('commandCenter.startAgainAria', { name: a.name })} title={t('commandCenter.startAgainTitle')}>
+              {starting === a.id ? t('common.restarting') : t('commandCenter.startAgain')}
+            </span>
+          </PixelButton>
           <button
             onClick={() => removeArchivedAgent(a.id)}
             style={{ border: 'none', background: 'transparent', cursor: 'pointer', color: 'var(--cth-ink-500)', flexShrink: 0 }}

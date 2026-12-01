@@ -60,6 +60,9 @@ export async function restartAgentSession(a: Agent, model: string | undefined, o
       giveUpOnResume('Session transcript not found; current process was left running.');
     }
   }
+  // An agent with a worktree of its own goes back to it, whatever else its record names (the revive and restore
+  // paths do the same). A worktree the person deleted is not used.
+  const cwd = a.worktreePath && (await window.cth.gitIsRepo(a.worktreePath)) ? a.worktreePath : a.cwd;
   // Capture the live grid before replacing anything. Restart & Continue
   // recreates only this agent's xterm; model changes retain the old
   // in-place reset behavior.
@@ -90,7 +93,7 @@ export async function restartAgentSession(a: Agent, model: string | undefined, o
   const hive = {
     id: a.id,
     name: a.name,
-    cwd: a.cwd,
+    cwd,
     provider,
     isGod: a.isGod,
     isAssistant: a.isAssistant,
@@ -98,7 +101,7 @@ export async function restartAgentSession(a: Agent, model: string | undefined, o
   };
   const res = await window.cth.spawnPty({
     id: a.ptyId,
-    cwd: a.cwd,
+    cwd,
     command: exe,
     args,
     provider,

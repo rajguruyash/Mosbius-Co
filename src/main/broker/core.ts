@@ -48,9 +48,12 @@ export interface BrokerCoreOptions {
   routes: BrokerRoute[];
   /** What a request that no route owns is told (kept byte-compatible with the REST broker). */
   notFoundMessage: string;
+  /** Whether an agent is held (paused or halted) by the operator: it is refused while it is. */
+  held?(agentId: string): boolean;
 }
 
 interface ActiveRequest {
+  agentId: string;
   ac: AbortController;
   res: ServerResponse;
   integrationId?: string;
@@ -145,9 +148,10 @@ export class BrokerCore {
       // 5) Route, then channel. A token for the wrong channel looks like a bad token.
       if (!route) return sendError(res, 404, 'not_found', this.opts.notFoundMessage);
       if (cap.channel !== route.channel) return sendError(res, 401, 'unauthorized', UNAUTHORIZED);
+      if (this.opts.held?.(cap.agentId)) return sendError(res, 403, 'forbidden', 'this agent is paused or stopped by the operator');
 
       // 6) Hand over, tracked so a revoke can cut the request off.
-      const active: ActiveRequest = { ac: new AbortController(), res };
+      const active: ActiveRequest = { agentId: cap.agentId, ac: new AbortController(), res };
       let set = this.active.get(cap.id);
       if (!set) { set = new Set(); this.active.set(cap.id, set); }
       set.add(active);
@@ -165,6 +169,11 @@ export class BrokerCore {
     } catch {
       BrokerCore.internalError(res);
     }
+  }
+
+  /** Cut every request one agent is making now. */
+  cutAgent(agentId: string): void {
+    for (const set of this.active.values()) for (const a of [...set]) if (a.agentId === agentId) BrokerCore.cut(a);
   }
 
   /** Whatever went wrong, the caller learns nothing about it. */

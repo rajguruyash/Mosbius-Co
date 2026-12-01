@@ -1,5 +1,5 @@
 import { app } from 'electron';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import {
@@ -13,6 +13,7 @@ import { defaultMcpDefaults, type McpEngine } from '../shared/mcpCatalog';
 import type { McpGrants } from './broker/permissions';
 import { MAX_AGENT_TOKEN_CAP } from '../shared/tokenCaps';
 import { expandTilde, normalizeHiveHome } from './fs';
+import { sleepSync, writeFileAtomic } from './atomicFile';
 import type { IntegrationRecord } from '../shared/integrations';
 import { stripSecrets } from './configSecrets';
 import {
@@ -298,7 +299,7 @@ export interface HarnessConfig {
   /** Default per-worker TOTAL-token cap (input+output+cache) applied to every
    *  god-triggered ephemeral worker; a worker's own spawn-request `tokenCap`
    *  overrides it. When the effective cap is exceeded the worker is reaped (its
-   *  committed work preserved) and god is informed. This is PLUMBING for a later
+   *  worktree and branch are kept) and god is informed. This is PLUMBING for a later
    *  budget feature: per the human directive there is NO per-worker cap today, so
    *  the default is 0 = UNLIMITED — the mechanism is wired but never throttles
    *  unless someone explicitly sets a positive cap (per request or here). */
@@ -946,39 +947,73 @@ function ensureClaudeGlobalPermissions(home: string): void {
 type ClaudeProjectConfig = Record<string, unknown> & { hasTrustDialogAccepted?: boolean };
 type ClaudeConfig = Record<string, unknown> & { projects?: Record<string, ClaudeProjectConfig> };
 
+/** How long to wait for a running Claude Code to finish saving, and how old its lock is when it can only be left over
+ *  from one that died (a live one keeps touching it). */
+const CLAUDE_LOCK_WAIT_MS = 2_000;
+const CLAUDE_LOCK_STALE_MS = 30_000;
+
+/**
+ * Claude Code saves ~/.claude.json while holding the folder ~/.claude.json.lock, starting from what it read under that
+ * lock. Writing under the same lock keeps either side from undoing the other's change, which left a newly started agent
+ * at the folder trust question. A lock that stays held is waited for only briefly; the write then goes ahead.
+ */
+function underClaudeLock(file: string, work: () => void): void {
+  const lock = `${file}.lock`;
+  const deadline = Date.now() + CLAUDE_LOCK_WAIT_MS;
+  let held = false;
+  while (!held) {
+    try { mkdirSync(lock); held = true; }
+    catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') break;
+      try { if (Date.now() - statSync(lock).mtimeMs > CLAUDE_LOCK_STALE_MS) { rmdirSync(lock); continue; } }
+      catch { /* released meanwhile: try again */ }
+      if (Date.now() > deadline) { console.warn(`[config] ${lock} stayed held; writing ${file} anyway`); break; }
+      sleepSync(25);
+    }
+  }
+  try { work(); }
+  finally { if (held) { try { rmdirSync(lock); } catch { /* already gone */ } } }
+}
+
 function ensureClaudeProjectTrust(home: string, cwd: string): void {
   const p = join(home, '.claude.json');
   try {
-    let c: ClaudeConfig = {};
-    if (existsSync(p)) {
-      const parsed: unknown = JSON.parse(readFileSync(p, 'utf8'));
-      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return;
-      c = parsed as ClaudeConfig;
-    }
-    // Claude Code looks this entry up under a path normalised to FORWARD
-    // slashes — its own lookup walks parents with `o.startsWith(r + "/")`, and
-    // the entries it writes on Windows are keyed "C:/Users/…". Writing only the
-    // raw Windows path ("C:\Users\…") puts the flag somewhere Claude never
-    // reads, so the agent still hits the interactive "Accessing workspace /
-    // Quick safety check" dialog, which it cannot answer: god exits 1 and every
-    // message to it sits at "waiting".
-    //
-    // Both spellings are written — the normalised one is what current Claude
-    // reads, the raw one keeps older builds working. On macOS and Linux the two
-    // are identical, the Set collapses to one key, and this is a no-op.
-    const keys = Array.from(new Set([cwd.replace(/\\/g, '/'), cwd]));
-    if (keys.some((k) => c.projects?.[k]?.hasTrustDialogAccepted !== true)) {
-      c.projects = c.projects ?? {};
-      for (const k of keys) {
-        c.projects[k] = { ...(c.projects[k] ?? {}), hasTrustDialogAccepted: true };
-      }
-      writeFileSync(p, JSON.stringify(c, null, 2), 'utf8');
-    }
+    underClaudeLock(p, () => writeClaudeProjectTrust(p, cwd));
   } catch (error) {
     console.warn(
       `[config] Could not safely update Claude config at ${p}:`,
       error instanceof Error ? error.message : String(error),
     );
+  }
+}
+
+function writeClaudeProjectTrust(p: string, cwd: string): void {
+  let c: ClaudeConfig = {};
+  if (existsSync(p)) {
+    const parsed: unknown = JSON.parse(readFileSync(p, 'utf8'));
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    c = parsed as ClaudeConfig;
+  }
+  // Claude Code looks this entry up under a path normalised to FORWARD
+  // slashes — its own lookup walks parents with `o.startsWith(r + "/")`, and
+  // the entries it writes on Windows are keyed "C:/Users/…". Writing only the
+  // raw Windows path ("C:\Users\…") puts the flag somewhere Claude never
+  // reads, so the agent still hits the interactive "Accessing workspace /
+  // Quick safety check" dialog, which it cannot answer: god exits 1 and every
+  // message to it sits at "waiting".
+  //
+  // Both spellings are written — the normalised one is what current Claude
+  // reads, the raw one keeps older builds working. On macOS and Linux the two
+  // are identical, the Set collapses to one key, and this is a no-op.
+  const keys = Array.from(new Set([cwd.replace(/\\/g, '/'), cwd]));
+  if (keys.some((k) => c.projects?.[k]?.hasTrustDialogAccepted !== true)) {
+    c.projects = c.projects ?? {};
+    for (const k of keys) {
+      c.projects[k] = { ...(c.projects[k] ?? {}), hasTrustDialogAccepted: true };
+    }
+    // replaced whole, so Claude never reads half of it; where the file is a link, what it leads to is replaced
+    const target = existsSync(p) ? realpathSync(p) : p;
+    writeFileAtomic(target, JSON.stringify(c, null, 2), { mode: existsSync(target) ? statSync(target).mode & 0o777 : 0o600 });
   }
 }
 

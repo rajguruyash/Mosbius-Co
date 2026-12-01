@@ -3,12 +3,15 @@ import { useTranslation } from 'react-i18next';
 import { PixelButton } from './PixelButton';
 import { AgentHoldButton } from './AgentHoldButton';
 import { isComposingKey } from '@shared/imeGuard';
+import { useStore } from '@/store/store';
+import { restartAgentSession } from '@/agents/restartAgent';
 
 /**
- * Operator control for one agent (#7C.1-7C.3) — pause (deny tools at the next
- * boundary), graceful halt (clean stop), and mid-run steering (inject context
- * without typing into the TUI). All ride Claude Code's hook-return protocol; no
- * PTY keystrokes. A thin strip under the agent header.
+ * Operator control for one agent (#7C.1-7C.3) — pause (freeze the agent and
+ * everything it started), halt (end it all now), and mid-run steering (inject
+ * context without typing into the TUI). The main process enforces Pause and Halt
+ * on the processes themselves; Resume carries on, or, after a halt, restarts the
+ * agent with its conversation. A thin strip under the agent header.
  *
  * The labels used to be "CONTROL", "pause", "halt", "steer", which told you the
  * mechanism and nothing about the consequence. "Control" what, and what is the
@@ -52,10 +55,20 @@ export function AgentControlStrip({ agentId }: { agentId: string }) {
     noteTimer.current = setTimeout(() => setNote(''), 1800);
   };
 
+  const held = !!snap && (snap.paused || snap.halted);
   const togglePause = async () => {
-    const s = snap?.paused ? await window.cth.controlResume(agentId) : await window.cth.controlPause(agentId, true);
+    const wasHalted = !!snap?.halted;
+    const s = held ? await window.cth.controlResume(agentId) : await window.cth.controlPause(agentId, true);
     if (s) setSnap(s);
-    flash(snap?.paused ? t('agentControl.flashResumed') : t('agentControl.flashPaused'));
+    flash(held ? t('agentControl.flashResumed') : t('agentControl.flashPaused'));
+    // a halted agent's process is gone: Resume starts it again with its conversation
+    if (wasHalted) {
+      const agent = useStore.getState().agents.find((a) => a.id === agentId);
+      if (agent) {
+        try { await restartAgentSession(agent, agent.model, { resume: true, resumeOptional: true }); }
+        catch (e) { flash(e instanceof Error ? e.message : String(e)); }
+      }
+    }
   };
   const halt = async () => {
     const s = await window.cth.controlHalt(agentId);
@@ -78,18 +91,17 @@ export function AgentControlStrip({ agentId }: { agentId: string }) {
       borderBottom: '1px solid var(--cth-ink-300)', flexShrink: 0
     }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-        {/* Neither of these kills anything, and the old two-word labels never
-            said so — the difference is WHEN the agent stops and whether it keeps
-            its session. Say the consequence on the button, the detail on hover. */}
-        <PixelButton variant={snap?.paused ? 'primary' : 'secondary'} size="sm" onClick={togglePause}>
+        {/* Say the consequence on the button, the detail on hover: pause keeps
+            the agent frozen where it is; halt ends it (its conversation is kept). */}
+        <PixelButton variant={held ? 'primary' : 'secondary'} size="sm" onClick={togglePause}>
           <span
             className="cth-tip cth-tip-left cth-tip-wrap"
-            data-tip={snap?.paused
+            data-tip={held
               ? t('agentControl.allowToolsTip')
               : t('agentControl.blockToolsTip')}
-            aria-label={snap?.paused ? t('agentControl.allowToolsAria') : t('agentControl.blockToolsAria')}
+            aria-label={held ? t('agentControl.allowToolsAria') : t('agentControl.blockToolsAria')}
           >
-            {snap?.paused ? t('agentControl.allowTools') : t('agentControl.blockTools')}
+            {held ? t('agentControl.allowTools') : t('agentControl.blockTools')}
           </span>
         </PixelButton>
         <PixelButton variant="destructive" size="sm" onClick={halt}>

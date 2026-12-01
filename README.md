@@ -12,7 +12,7 @@ Open a workspace, add agents, and watch them work. Each agent is a real command-
 >
 > **New in v1.1.0: the Agent Huddle.** Your AI team doesn't need a babysitter. A small window keeps every agent within reach, and notifications you can answer tell you when to step in. [See the Huddle](#agent-huddle). For macOS on Apple silicon and Windows.
 
-**Contents:** [Features](#features) · [Seven locations](#the-seven-locations) · [Agent Huddle](#agent-huddle) · [Coding agents](#coding-agents) · [Integrations](#integrations-and-the-mcp-ecosystem) · [Skills](#skills) · [Access and permissions](#agent-access-and-permissions) · [Downloads](#installation-and-downloads) · [Quick start](#quick-start) · [Previews](#feature-previews) · [Technology](#technology) · [Documentation](#documentation) · [Licence](#licence-and-credits)
+**Contents:** [Features](#features) · [Seven locations](#the-seven-locations) · [In motion](#see-it-in-motion) · [Agent Huddle](#agent-huddle) · [Coding agents](#coding-agents) · [Integrations](#integrations-and-the-mcp-ecosystem) · [Skills](#skills) · [Access and permissions](#agent-access-and-permissions) · [Downloads](#installation-and-downloads) · [Quick start](#quick-start) · [Previews](#feature-previews) · [Technology](#technology) · [Documentation](#documentation) · [Licence](#licence-and-credits)
 
 ## Features
 
@@ -52,6 +52,23 @@ Each location is its own workspace with its own boss and team. Press **1** to **
   </tr>
   <tr>
     <td width="33%" valign="top"><img src="screenshots/lasertag.png" alt="Laser tag arena"><br><b>Laser tag</b><br><sub>Neon barriers and two bases.</sub></td>
+  </tr>
+</table>
+
+## See it in motion
+
+Little stories from the office, played by the same characters and rooms as the app.
+
+<p align="center"><img src="screenshots/motion/street.gif" alt="The crew outside MacLaren's while a cab goes past" width="760"></p>
+
+<table>
+  <tr>
+    <td width="50%" valign="top"><img src="screenshots/motion/reel-the-gang-arrives.gif" alt="The gang arrives outside MacLaren's"><br><b>The gang arrives</b><br><sub>A cab goes past, Ted turns up with the umbrella, and the five of them collect outside MacLaren's.</sub></td>
+    <td width="50%" valign="top"><img src="screenshots/motion/reel-the-office-comes-alive.gif" alt="Agents are hired and sit down at their desks at GNB"><br><b>The office comes alive</b><br><sub>Agents are hired, cross the bank floor, sit down and the monitors come on.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img src="screenshots/motion/reel-the-late-night-session.gif" alt="A late-night session in Ted's apartment"><br><b>The late-night session</b><br><sub>Rain on the window, two sessions still running, and the shape of a long evening.</sub></td>
+    <td width="50%" valign="top"><img src="screenshots/motion/reel-the-legendary-deployment.gif" alt="A deployment, then everyone downstairs in the booth at MacLaren's"><br><b>The legendary deployment</b><br><sub>Green tests, a deploy, and everyone downstairs in the booth.</sub></td>
   </tr>
 </table>
 

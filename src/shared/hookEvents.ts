@@ -7,6 +7,13 @@ export interface HookEvent {
   source?: string;
   message?: string;
   blocked?: boolean;
+  /** The event came from one of the agent's own subagents, not from the agent's own turn. */
+  subagent?: boolean;
+}
+
+/** Whether this event ends the agent's turn. Anything one of its subagents finishes, at any depth, does not. */
+export function endsAgentTurn(e: Pick<HookEvent, 'event' | 'subagent'>): boolean {
+  return (e.event === 'Stop' || e.event === 'SubagentStop') && e.subagent !== true;
 }
 
 const OPTIONAL_STRING_FIELDS = ['tool', 'notificationType', 'source', 'message'] as const;
@@ -25,6 +32,8 @@ export function validateHookEvent(value: unknown): value is HookEvent {
   for (const field of OPTIONAL_STRING_FIELDS) {
     if (candidate[field] !== undefined && typeof candidate[field] !== 'string') return false;
   }
+
+  if (candidate.subagent !== undefined && typeof candidate.subagent !== 'boolean') return false;
 
   return candidate.blocked === undefined || typeof candidate.blocked === 'boolean';
 }
