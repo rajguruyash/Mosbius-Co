@@ -195,6 +195,10 @@ test('commands: nothing the person\'s git would take for a repository can be mad
   } finally { w.done(); }
 });
 
+// In the sandbox "git" is Apple's /usr/bin/git, which finds the real one through xcrun. Where that lookup is not saved
+// yet (a fresh Mac, such as GitHub's runner), xcrun tries to save it, is refused, says so, and git runs all the same.
+const XCRUN_CACHE_REFUSED = /^git: error: couldn't create cache file '[^'\n]*\/xcrun_db-\w+' \(errno=Operation not permitted\)$/gm;
+
 test('commands: git\'s own work in a cloned project still succeeds, with branches named like settings and hooks', { skip: !mac }, () => {
   const w = workspace();
   try {
@@ -216,7 +220,7 @@ test('commands: git\'s own work in a cloned project still succeeds, with branche
     ]) {
       const r = run(profile, clone, script);
       assert.equal(r.status, 0, `${what}: ${r.stderr}`);
-      assert.doesNotMatch(r.stderr, /not permitted/i, what);
+      assert.doesNotMatch(r.stderr.replace(XCRUN_CACHE_REFUSED, ''), /not permitted/i, what);
     }
   } finally { w.done(); }
 });
