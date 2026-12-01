@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import './huddle-ui.css';
 import { useTranslation } from 'react-i18next';
-import type { HuddleAgentView, HuddleState } from '@shared/huddle';
+import type { HuddleAgentView, HuddleLocations, HuddleState } from '@shared/huddle';
+import { belongsAt, shownAs } from '@shared/locationRoster';
 import { useDirectionSync } from '@/i18n/useDirection';
 import { AgentPanel } from './AgentPanel';
 import { HuddleCharacter } from './HuddleCharacter';
@@ -77,6 +78,32 @@ function AgentCard({ agent, notes, single, detailed, onOpen, now }: {
   );
 }
 
+/**
+ * One button per location, numbered like the floor's tabs. The one being shown is filled; a location nobody was added to is
+ * dimmed ("off"); a dot marks one where somebody is waiting for a person, so a request is never hidden behind a location.
+ */
+function LocationBar({ locations, onPick }: { locations: HuddleLocations; onPick: (id: string) => void }): JSX.Element {
+  const { t } = useTranslation();
+  const here = locations.list.find((l) => l.id === locations.viewed);
+  const describe = (l: HuddleLocations['list'][number]): string =>
+    `${l.label}: ${l.on ? t('huddle.location.crew', { count: l.crew }) : t('huddle.location.off')}${l.attention > 0 ? ` · ${t('huddle.location.needsYou', { count: l.attention })}` : ''}`;
+  return (
+    <nav className="hd-locs" aria-label={t('huddle.location.title')} data-viewed={locations.viewed}>
+      <span className="hd-locs-name" title={here ? describe(here) : undefined}>{here?.label}</span>
+      <span className="hd-locs-chips">
+        {locations.list.map((l, i) => (
+          <button
+            key={l.id} type="button" data-loc={l.id} data-state={l.on ? 'on' : 'off'}
+            className={`hd-loc${l.id === locations.viewed ? ' hd-loc-view' : ''}${l.on ? '' : ' hd-loc-off'}${l.attention > 0 ? ' hd-loc-asking' : ''}`}
+            aria-pressed={l.id === locations.viewed} aria-label={describe(l)} title={describe(l)}
+            onClick={() => onPick(l.id)}
+          >{i + 1}</button>
+        ))}
+      </span>
+    </nav>
+  );
+}
+
 type Panel = 'agents' | 'inbox' | 'prefs';
 
 export function HuddleApp(): JSX.Element {
@@ -109,8 +136,15 @@ export function HuddleApp(): JSX.Element {
   const open = records.filter((r) => r.actionRequired && !r.resolution).sort((a, b) => b.createdAt - a.createdAt);
 
   if (!state) return <div className="hd-root" />;
-  const agents = state.agents;
-  const sel = selected ? agents.find((a) => a.id === selected) : undefined;
+  // One location's agents at a time: the app's own until a person picks another here. The boss wears the local boss, as he
+  // does on the floor. Someone is looked up among everyone, so a notification from another location still opens its agent.
+  const locs = state.locations;
+  const viewed = locs?.viewed;
+  const bossHere = locs?.list.find((l) => l.id === viewed)?.boss;
+  const everyone = state.agents;
+  const agents = (viewed ? everyone.filter((a) => belongsAt(a, viewed)) : everyone).map((a) => shownAs(a, bossHere));
+  const selAgent = selected ? everyone.find((a) => a.id === selected) : undefined;
+  const sel = selAgent ? shownAs(selAgent, bossHere) : undefined;
   const pending = snap?.pending ?? open.length;
   const unread = snap?.unread ?? 0;
 
@@ -120,7 +154,7 @@ export function HuddleApp(): JSX.Element {
         {level === 'agent' ? (
           <button className="hd-hbtn" data-act="back" onClick={() => setLevel('expanded')} aria-label={t('huddle.back')} title={t('huddle.back')}>←</button>
         ) : null}
-        <h1 className="hd-title">{level === 'agent' && sel ? sel.name : t('huddle.titleCount', { count: state.counts.total })}</h1>
+        <h1 className="hd-title">{level === 'agent' && sel ? sel.name : t('huddle.titleCount', { count: agents.length })}</h1>
         <span className="hd-spacer" />
         <button className={`hd-hbtn hd-bell${pending > 0 ? ' hd-bell-pending' : ''}`} data-act="bell" onClick={() => { setPanel('inbox'); setLevel('expanded'); void window.huddle.markAllRead(); }}
           aria-label={`${t('huddle.notifications.bell')}${pending ? `: ${t('huddle.notifications.pending', { count: pending })}` : unread ? `: ${t('huddle.notifications.unread', { count: unread })}` : ''}`} title={t('huddle.notifications.bell')}>
@@ -134,6 +168,8 @@ export function HuddleApp(): JSX.Element {
           <span aria-hidden="true">⇱</span>{level !== 'compact' && <span className="hd-open-app-text">{t('huddle.openAppShort')}</span>}
         </button>
       </header>
+
+      {locs && level !== 'agent' && <LocationBar locations={locs} onPick={(id) => { void window.huddle.setLocation(id); }} />}
 
       {level === 'compact' && (
         <main className="hd-list" aria-label={t('huddle.title')}>

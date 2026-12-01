@@ -1,15 +1,19 @@
 import { useEffect } from 'react';
-import type { RosterAgent } from '@shared/huddle';
+import type { LocationView, RosterAgent } from '@shared/huddle';
+import { locationOf } from '@shared/locationRoster';
 import i18n from '@/i18n';
 import { restartAgentSession } from '@/agents/restartAgent';
 import { setActivityStates } from '@/scene/office/activityStates';
+import { himymLocations } from '@/scene/office/locationInfo';
 import { useStore, type Agent } from '@/store/store';
 
 /** The agent as the main process needs to know it: who it is and how it looks, never its output. */
-export function toRosterAgent(a: Agent, queued: number): RosterAgent {
+export function toRosterAgent(a: Agent, queued: number, location?: string): RosterAgent {
   return {
     id: a.id, name: a.name, character: a.character, accent: a.accent,
     ...(a.isGod ? { isGod: true } : {}),
+    // the boss is at every location; everyone else was added at one
+    ...(location && !a.isGod ? { location } : {}),
     ...(a.isAssistant ? { isAssistant: true } : {}),
     ...(a.ptyId ? { ptyId: a.ptyId } : {}),
     ...(a.provider ? { provider: a.provider } : {}),
@@ -37,12 +41,15 @@ export function useHuddleBridge(enabled: boolean): void {
     let last = '';
     const publish = (): void => {
       timer = null;
-      const { agents, messageQueues } = useStore.getState();
-      const roster = agents.map((a) => toRosterAgent(a, messageQueues[a.id]?.length ?? 0));
-      const json = JSON.stringify(roster);
+      const { agents, messageQueues, agentLocations, hqLocation, officeTheme } = useStore.getState();
+      // The floor's locations and who was added at which one: the Huddle shows one location's agents at a time.
+      const locations = officeTheme === 'himym' ? himymLocations() : null;
+      const roster = agents.map((a) => toRosterAgent(a, messageQueues[a.id]?.length ?? 0, locations ? locationOf(agentLocations, a.id) : undefined));
+      const view: LocationView | null = locations ? { current: hqLocation, locations } : null;
+      const json = JSON.stringify([roster, view]);
       if (json === last) return; // nothing the Huddle shows has changed
       last = json;
-      window.cth.huddlePublishRoster(roster);
+      window.cth.huddlePublishRoster(roster, view);
     };
     publish();
     // the store changes on every streamed line; one report per quarter second is plenty

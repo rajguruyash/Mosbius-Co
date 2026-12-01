@@ -1860,6 +1860,12 @@
     "openHuddle": "التجمّع",
     "settingsTab": "الإعدادات",
     "titleCount": "تجمّع الوكلاء · {{count}}",
+    "location": {
+      "title": "الموقع",
+      "crew": "{{count}} هنا",
+      "off": "لا نشاط",
+      "needsYou": "{{count}} بانتظارك"
+    },
     "openApp": "العودة إلى التطبيق الكامل",
     "openAppShort": "افتح التطبيق",
     "expand": "توسيع",

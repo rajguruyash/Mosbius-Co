@@ -32,6 +32,8 @@ const api = {
 
   /** Compact list, expanded panel, or one agent. The window resizes to fit. */
   setLevel: (level: HuddleLevel, agentId?: string): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('huddle:setLevel', level, agentId),
+  /** Show the agents of one location (null: the one the main window is on). The hub keeps the pick until the app moves elsewhere. */
+  setLocation: (id: string | null): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('huddle:setLocation', id),
   /** The person is typing into one of the Huddle's fields: only then may the window take the keyboard. */
   keyboard: (on: boolean): Promise<{ ok: boolean }> => ipcRenderer.invoke('huddle:keyboard', on),
   /** Back to the full app: the main window returns and the Huddle closes. */

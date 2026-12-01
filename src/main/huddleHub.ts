@@ -16,8 +16,9 @@ import {
 } from '../shared/agentActivity';
 import {
   KEY_BYTES, emptyCounts, formatOutgoing, type AttachmentRef, type CommandResult, type HuddleAgentView, type HuddleCommand, type HuddleCounts,
-  type HuddleModeState, type HuddleState, type RosterAgent
+  type HuddleLocations, type HuddleModeState, type HuddleState, type LocationView, type RosterAgent
 } from '../shared/huddle';
+import { belongsAt, summarizeLocations, viewedLocation } from '../shared/locationRoster';
 import { intentFromStuckPrompt } from '../shared/notifications';
 import type { ActivityTracker } from './activityTracker';
 import type { NotificationService } from './notifyService';
@@ -69,6 +70,10 @@ export class HuddleHub {
   private readonly stuck = new Map<string, { since: number; raised: boolean }>();
   /** When a crashed agent's last open notification was dealt with, so its card can leave shortly after. */
   private readonly dealtWithAt = new Map<string, number>();
+  /** What a main window says about the floor's locations and the one it is on. */
+  private readonly locationViews = new Map<number, LocationView>();
+  /** The location a person picked in the Huddle. It lasts until the main window moves to another location. */
+  private picked: string | null = null;
   private timer: unknown = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private lastSent = '';
@@ -85,8 +90,45 @@ export class HuddleHub {
     this.refresh();
   }
 
+  /** The main window reports its locations and the one it is on (null: it has none to report). */
+  setLocationView(source: number, view: LocationView | null): void {
+    const before = this.currentLocationView()?.current;
+    if (view) this.locationViews.set(source, view); else this.locationViews.delete(source);
+    const now = this.currentLocationView();
+    // The app moved to another location (or the one picked is gone): the Huddle follows the app again.
+    if (before !== now?.current || (this.picked !== null && !now?.locations.some((l) => l.id === this.picked))) this.picked = null;
+    this.refresh();
+  }
+
+  private currentLocationView(): LocationView | null {
+    let last: LocationView | null = null;
+    for (const v of this.locationViews.values()) last = v;
+    return last;
+  }
+
+  /** A person picks the location the Huddle shows; picking the app's own location, or null, goes back to following the app. */
+  pickLocation(id: string | null): boolean {
+    const view = this.currentLocationView();
+    if (id !== null && !view?.locations.some((l) => l.id === id)) return false;
+    this.picked = id === view?.current ? null : id;
+    this.refresh();
+    return true;
+  }
+
+  /** The app reports locations, so the Huddle has its location row. */
+  hasLocations(): boolean { return this.locationViews.size > 0; }
+
+  /** How many cards the Huddle shows now: the whole floor's, or those of the one location it is looking at. */
+  visibleCount(): number {
+    const s = this.build();
+    const viewed = s.locations?.viewed;
+    return viewed ? s.agents.filter((a) => belongsAt(a, viewed)).length : s.agents.length;
+  }
+
   /** A window that owned a roster has closed. Its agents went with it, so their cards go at once. */
   dropSource(source: number): void {
+    this.locationViews.delete(source);
+    if (this.picked !== null && !this.currentLocationView()) this.picked = null;
     const gone = this.sources.get(source);
     if (!this.sources.delete(source)) return;
     for (const a of gone ?? []) {
@@ -191,6 +233,7 @@ export class HuddleHub {
     return {
       id, name: entry.name, character: entry.character, accent: entry.accent,
       isGod: entry.isGod === true,
+      ...(entry.location ? { location: entry.location } : {}),
       ...(entry.provider ? { provider: entry.provider } : {}),
       ...(entry.model ? { model: entry.model } : {}),
       ...(entry.description ? { description: entry.description } : {}),
@@ -293,7 +336,21 @@ export class HuddleHub {
       if (v.state === 'error') counts.error += 1;
       if (v.state === 'paused') counts.paused += 1;
     }
-    return { v: 1, at: now, agents: ordered, counts, mode: this.ports.mode(), mainAvailable };
+    const locations = this.locationsFor(ordered);
+    return { v: 1, at: now, agents: ordered, counts, mode: this.ports.mode(), mainAvailable, ...(locations ? { locations } : {}) };
+  }
+
+  /** The Huddle's location row: every location with what is going on there, and the one being shown. */
+  private locationsFor(views: readonly HuddleAgentView[]): HuddleLocations | undefined {
+    const view = this.currentLocationView();
+    if (!view) return undefined;
+    const viewed = viewedLocation(view.locations, view.current, this.picked) ?? view.current;
+    const list = summarizeLocations(view.locations, views.map((v) => ({
+      isGod: v.isGod, location: v.location,
+      working: v.state === 'working' || v.state === 'researching',
+      attention: !!v.attention || needsHuman(v.state)
+    })));
+    return { current: view.current, viewed, list };
   }
 
   state(): HuddleState { return this.build(); }

@@ -111,8 +111,23 @@
         if ($('room-title')) $('room-title').textContent = room ? room.label : id;
         if ($('room-blurb')) $('room-blurb').textContent = room ? room.blurb : '';
       });
-      tabs($('room-tabs'), order.map((id) => ({ id, label: (rooms[id] || {}).label || id })), (id) => scene.show(id));
+      // Each room has its own crew: the agent row and the Huddle under the room show whoever is in the room on show.
+      // The Huddle's "Open this room" presses that room's tab, so the tab strip stays the one way to change rooms.
+      const crew = M.initCrew ? M.initCrew({
+        scene, order, rooms,
+        goTo: (id) => { const tab = $('room-tabs') && $('room-tabs').querySelector(`[data-id="${id}"]`); if (tab) tab.click(); },
+        els: {
+          wrap: $('room-crew'), title: $('crew-title'), row: $('crew-row'), status: $('crew-status'), reset: $('crew-reset'),
+          huddle: $('crew-huddle'), huddleTitle: $('crew-huddle-title'), huddleToggle: $('crew-huddle-toggle'),
+          locs: $('crew-locs'), viewing: $('crew-viewing'), list: $('crew-list'),
+        },
+      }) : null;
+      tabs($('room-tabs'), order.map((id) => ({ id, label: (rooms[id] || {}).label || id })), (id) => {
+        scene.show(id);
+        if (crew) crew.go(id);
+      });
       scene.show(order[0]);
+      if (crew) crew.go(order[0]);
     }
 
     // ── reels ──

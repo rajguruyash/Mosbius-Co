@@ -67,7 +67,7 @@ An honest table. "Checked" means a run is recorded in this repository; each row 
 |---|---|---|
 | macOS, Apple Silicon | Developed and tested: the automated suite, the real desktop app driven (development and packaged), the three agent CLIs | `evidence/ui-packaged/`, `evidence/ui/` |
 | macOS, Intel | A universal build is configured and was built; **never run on an Intel Mac** | `electron-builder.yml` |
-| Windows, x64 | Installers published (v1.0.0.0, before the platform in this page, and v1.1.0.0, the Huddle release); cross-built on a Mac; **never run on Windows**; a manual CI workflow exists and has never run | `.github/workflows/platforms.yml` |
+| Windows, x64 | Installers published (v1.0.0.0, before the platform in this page, v1.1.0.0, the Huddle release, and v1.1.0.1, the update that gives each location its own crew); cross-built on a Mac; **never run on Windows**; a manual CI workflow exists and has never run | `.github/workflows/platforms.yml` |
 | Linux | An AppImage target is configured; **not built, not run** | `electron-builder.yml` |
 | Claude Code, Codex CLI, Gemini CLI | Verified with the real CLIs; Codex and Gemini with a stand-in model and provider; no real Gemini login | the table under [Agent CLIs](#agent-clis-what-was-run)(#agent-clis-what-was-run) |
 | Local MCP servers | Locally tested on macOS (real tool calls) | `evidence/stage-b/` |
@@ -441,7 +441,7 @@ What `website:build` writes and checks:
 
 Things the product does not do yet, kept here so the README and the website can stay about what it does:
 
-- **Moving an agent between locations.** An agent belongs to the location that was open when you added it. Changing location changes which crew you are looking at and never touches a session. There is no control yet to move an existing agent from one location to another (`setAgentLocation` exists in the store and nothing calls it).
+- **Moving an agent between locations.** An agent belongs to the location that was open when you added it. Changing location changes which crew you are looking at and never touches a session. There is no control yet to move an existing agent from one location to another (`setAgentLocation` exists in the store and nothing calls it). The agent row under the floor and the Huddle both list only the crew of the location they are showing (its boss, cast as that location's own character, then the agents added there), from one set of rules in `src/shared/locationRoster.ts`; the Huddle also has a button per location that changes what it shows and never what the app is on. The website's rooms do the same in miniature in `website/js/crew.js`, and `test/site-crew.test.cjs` holds its bosses to the app's world file.
 - **Linux.** An AppImage target is configured in `electron-builder.yml`; it has not been built or run.
 - **Integrations and skills for other agent CLIs.** Only Claude Code, Codex and Gemini CLI are handed integrations or have skills managed by the app; the other agents the app can start (Cursor, Copilot, Grok, Qwen, Kimi Code, OpenCode, Crush, Pi, Antigravity, or a custom command) run without them.
 - **Salesforce** is listed in the provider data as planned and is not offered.

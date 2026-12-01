@@ -1,0 +1,231 @@
+{
+  "team": [
+    {
+      "name": "Ted",
+      "role": "orchestrator",
+      "model": "Claude Opus 5.5"
+    },
+    {
+      "name": "Marshall",
+      "role": "backend and logic",
+      "model": "Claude Sonnet 5.5"
+    },
+    {
+      "name": "Lily",
+      "role": "design",
+      "model": "Claude Sonnet 4.6"
+    },
+    {
+      "name": "Tracy",
+      "role": "testing and helping",
+      "model": "Claude Haiku 5.5"
+    }
+  ],
+  "real": true,
+  "godAlive": true,
+  "cwds": {
+    "Ted": "~/Documents/maclarens-agents/evidence/team-test/r42900/h",
+    "Marshall": "~/Documents/maclarens-agents/evidence/team-test/r42900/w",
+    "Lily": "~/Documents/maclarens-agents/evidence/team-test/r42900/w",
+    "Tracy": "~/Documents/maclarens-agents/evidence/team-test/r42900/w"
+  },
+  "oriented": true,
+  "usageWeighted": 480878,
+  "finished": true,
+  "tedSaid": [
+    "t1 is done. I'm still waiting on Lily (design) and Tracy (tests). The inbox notification will wake me when either one replies.",
+    "Tracy reports PASS 13/13, so t3 is marked done. I'll re-run the tests myself once Lily replies. Tracy ran them on Node 26, so I'll use Node 22 (`/usr/local/bin/node`), which is what this project requires.",
+    "All three files meet the spec. Now I'm running the tests myself on Node 22.",
+    "All three delivered: Marshall's `todo.js` (30 lines) and Lily's `index.html` + `style.css` (36 lines, no JavaScript, one item ticked) meet the spec. I re-ran Tracy's `todo.test.js` on Node 22 and all 13 tests pass, so no fixes were needed."
+  ],
+  "userSaid": [
+    "<pasted_content id=\"c6ac\"> Team test. Keep everything small and quick. Marshall (backend and logic), Lily (design) and Tracy (testing) are already on the floor:",
+    "You have new hive inbox message(s) — at least: 2026-11-24T06-58-31-216Z-880612. Read your inbox, act on what is pending there, and move handled ones to inbox/.d"
+  ],
+  "screensAtEnd": [
+    {
+      "id": "pty-god",
+      "screen": []
+    },
+    {
+      "id": "pty-marshall-mwucdfpp",
+      "screen": []
+    },
+    {
+      "id": "pty-lily-mwucdgf3",
+      "screen": []
+    },
+    {
+      "id": "pty-tracy-mwucdh3r",
+      "screen": []
+    }
+  ],
+  "fleet": {
+    "cost": 0,
+    "tokens": 2447649,
+    "rows": [
+      {
+        "id": "god",
+        "name": "Ted",
+        "role": "orchestrator (god)",
+        "cwd": "~/Documents/maclarens-agents/evidence/team-test/r42900/h",
+        "isGod": true,
+        "breaker": "healthy",
+        "tokens": 1450508,
+        "usd": 0.7878,
+        "sessionUsd": 0.7878,
+        "lastTool": "Bash",
+        "lastActiveSecAgo": 61,
+        "inboxBacklog": 0,
+        "onHold": false
+      },
+      {
+        "id": "marshall-mwucdfpp",
+        "name": "Marshall",
+        "role": "a fresh harness",
+        "cwd": "~/Documents/maclarens-agents/evidence/team-test/r42900/w",
+        "isGod": false,
+        "breaker": "healthy",
+        "tokens": 184790,
+        "usd": 0.1129,
+        "sessionUsd": 0.1129,
+        "lastTool": "Bash",
+        "lastActiveSecAgo": 103,
+        "inboxBacklog": 0,
+        "onHold": false
+      },
+      {
+        "id": "lily-mwucdgf3",
+        "name": "Lily",
+        "role": "a fresh harness",
+        "cwd": "~/Documents/maclarens-agents/evidence/team-test/r42900/w",
+        "isGod": false,
+        "breaker": "healthy",
+        "tokens": 461203,
+        "usd": 0.4304,
+        "sessionUsd": 0.4304,
+        "lastTool": "Edit",
+        "lastActiveSecAgo": 72,
+        "inboxBacklog": 0,
+        "onHold": false
+      },
+      {
+        "id": "tracy-mwucdh3r",
+        "name": "Tracy",
+        "role": "a fresh harness",
+        "cwd": "~/Documents/maclarens-agents/evidence/team-test/r42900/w",
+        "isGod": false,
+        "breaker": "healthy",
+        "tokens": 351148,
+        "usd": 0.0109,
+        "sessionUsd": 0.0109,
+        "lastTool": "Bash",
+        "lastActiveSecAgo": 91,
+        "inboxBacklog": 0,
+        "onHold": false
+      }
+    ]
+  },
+  "messages": [
+    {
+      "from": "Ted",
+      "to": "Marshall",
+      "act": "request",
+      "subject": "Build todo.js (in-memory to-do API)",
+      "at": "2026-11-24T06:58:19.185Z"
+    },
+    {
+      "from": "Ted",
+      "to": "Lily",
+      "act": "request",
+      "subject": "Design index.html + style.css (to-do page)",
+      "at": "2026-11-24T06:58:19.186Z"
+    },
+    {
+      "from": "Ted",
+      "to": "Tracy",
+      "act": "request",
+      "subject": "Write + run todo.test.js (node:test)",
+      "at": "2026-11-24T06:58:19.186Z"
+    },
+    {
+      "from": "Marshall",
+      "to": "Ted",
+      "act": "done",
+      "subject": "todo.js built",
+      "at": "2026-11-24T06:58:31.216Z"
+    },
+    {
+      "from": "Tracy",
+      "to": "Ted",
+      "act": "done",
+      "subject": "todo.test.js written and run: PASS 13/13",
+      "at": "2026-11-24T06:58:41.749Z"
+    },
+    {
+      "from": "Lily",
+      "to": "Ted",
+      "act": "done",
+      "subject": "Re: Design index.html + style.css (to-do page)",
+      "at": "2026-11-24T07:00:00.000Z"
+    }
+  ],
+  "events": 16,
+  "produced": {
+    "todo.js": 563,
+    "index.html": 581,
+    "style.css": 1019,
+    "todo.test.js": 3903
+  },
+  "seconds": 203,
+  "marks": {
+    "start": 0,
+    "oriented": 48,
+    "huddleUp": 53,
+    "typing": 62,
+    "briefSent": 70,
+    "workersStart": 90,
+    "allWorking": 90,
+    "MarshallDone": 120,
+    "TracyDone": 130,
+    "LilyDone": 153,
+    "workEnded": 178,
+    "verdictShown": 187,
+    "end": 203
+  },
+  "testRun": "# tests 13 | # pass 13 | # fail 0",
+  "modelsUsed": {
+    "claude-opus-5-5": {
+      "sessions": 1,
+      "replies": 33,
+      "input": 68,
+      "cacheRead": 1866286,
+      "cacheWrite": 87331,
+      "output": 13991
+    },
+    "claude-sonnet-4-6": {
+      "sessions": 1,
+      "replies": 18,
+      "input": 26,
+      "cacheRead": 572472,
+      "cacheWrite": 161451,
+      "output": 6825
+    },
+    "claude-haiku-5-5": {
+      "sessions": 1,
+      "replies": 11,
+      "input": 22,
+      "cacheRead": 503575,
+      "cacheWrite": 34698,
+      "output": 12368
+    },
+    "claude-sonnet-5-5": {
+      "sessions": 1,
+      "replies": 4,
+      "input": 8,
+      "cacheRead": 159003,
+      "cacheWrite": 21524,
+      "output": 1966
+    }
+  }
+}

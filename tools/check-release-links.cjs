@@ -6,9 +6,9 @@
  * door of the README and the website) must offer the version in package.json.
  *
  * WHAT IT CHECKS. In README.md and website/index.html, two kinds of link into https://github.com/rajguruyash/Mosbius-Co:
- *   - a release page, .../releases/tag/<tag>. A macOS release is tagged v<version> (v1.1.0) and the Windows installer of the
- *     same version v<version>.0 (v1.1.0.0): it is built and published on its own, so it carries a fourth number. The
- *     download buttons open these pages.
+ *   - a release page, .../releases/tag/<tag>. A macOS release is tagged v<version> (v1.1.1) and the Windows installer is
+ *     built and published on its own, so it carries a fourth number (v1.1.0.0, v1.1.0.1) and may be a release behind.
+ *     The download buttons open these pages.
  *   - a file, .../releases/download/<tag>/Mosbius-Co-<version>-<platform>.<ext>. Earlier pages linked straight to these.
  * and these rules:
  *   1. a file link's tag and the version in its file name agree (v1.1.0 <-> Mosbius-Co-1.1.0-...);

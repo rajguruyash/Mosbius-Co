@@ -8,6 +8,8 @@
 
 Open a workspace, add agents, and watch them work. Each agent is a real command-line coding agent in its own terminal, signed in with the account you already have. Mosbius & Co. adds what a pile of terminal windows lacks: one place to see every agent, a crew with a boss on every floor, shared tasks and memory, and a controlled way to give each agent access to outside tools.
 
+> **New in v1.1.1: a crew for every location.** The agent row under the floor and the Huddle now show the agents of the location you are in, with that location's own boss, and the Huddle has a button for each location. [See the locations](#the-seven-locations). For macOS on Apple silicon and Windows.
+>
 > **New in v1.1.0: the Agent Huddle.** Your AI team doesn't need a babysitter. A small window keeps every agent within reach, and notifications you can answer tell you when to step in. [See the Huddle](#agent-huddle). For macOS on Apple silicon and Windows.
 
 **Contents:** [Features](#features) · [Seven locations](#the-seven-locations) · [Agent Huddle](#agent-huddle) · [Coding agents](#coding-agents) · [Integrations](#integrations-and-the-mcp-ecosystem) · [Skills](#skills) · [Access and permissions](#agent-access-and-permissions) · [Downloads](#installation-and-downloads) · [Quick start](#quick-start) · [Previews](#feature-previews) · [Technology](#technology) · [Documentation](#documentation) · [Licence](#licence-and-credits)
@@ -131,14 +133,14 @@ Sending, posting and deleting are never included by "read" or "write"; you tick 
 
 ## Installation and downloads
 
-**[⬇ Download for macOS (Apple silicon)](https://github.com/rajguruyash/Mosbius-Co/releases/tag/v1.1.0)** &nbsp;·&nbsp; **[⬇ Download for Windows (64-bit)](https://github.com/rajguruyash/Mosbius-Co/releases/tag/v1.1.0.0)** &nbsp;·&nbsp; [All releases](https://github.com/rajguruyash/Mosbius-Co/releases)
+**[⬇ Download for macOS (Apple silicon)](https://github.com/rajguruyash/Mosbius-Co/releases/tag/v1.1.1)** &nbsp;·&nbsp; **[⬇ Download for Windows (64-bit)](https://github.com/rajguruyash/Mosbius-Co/releases/tag/v1.1.0.1)** &nbsp;·&nbsp; [All releases](https://github.com/rajguruyash/Mosbius-Co/releases)
 
-Version 1.1.0, the Huddle release, is for **macOS on Apple silicon** and **Windows (64-bit)**. Intel Macs and Linux are not part of this release. Each button opens that release's page on GitHub, where the installer is. Earlier releases stay on the [releases page](https://github.com/rajguruyash/Mosbius-Co/releases); they do not have the Huddle.
+Version 1.1.1 is for **macOS on Apple silicon**, and **Windows (64-bit)** has its own installer, numbered 1.1.0.1. Intel Macs and Linux are not part of this release. Each button opens that release's page on GitHub, where the installer is. Earlier releases stay on the [releases page](https://github.com/rajguruyash/Mosbius-Co/releases); the ones before 1.1.0 do not have the Huddle.
 
 | Platform | Package | Release |
 |---|---|---|
-| macOS | `.dmg`, Apple Silicon | [v1.1.0](https://github.com/rajguruyash/Mosbius-Co/releases/tag/v1.1.0) |
-| Windows | `.exe` installer, 64-bit | [v1.1.0.0](https://github.com/rajguruyash/Mosbius-Co/releases/tag/v1.1.0.0) |
+| macOS | `.dmg`, Apple Silicon | [v1.1.1](https://github.com/rajguruyash/Mosbius-Co/releases/tag/v1.1.1) |
+| Windows | `.exe` installer, 64-bit | [v1.1.0.1](https://github.com/rajguruyash/Mosbius-Co/releases/tag/v1.1.0.1) |
 
 You need at least one coding agent installed and signed in. On macOS, open the `.dmg`, drag the app into Applications, and the first time right-click it and choose **Open**. On Windows, run the installer; if Windows asks you to confirm because it does not know the app yet, choose **More info**, then **Run anyway**. The Windows installer is new and has not been tried on a real Windows computer yet, so please [open an issue](https://github.com/rajguruyash/Mosbius-Co/issues) if something does not work. Running from source, requirements and troubleshooting are in [DEVELOPMENT.md](DEVELOPMENT.md).
 

@@ -1860,6 +1860,12 @@
     "openHuddle": "Huddle",
     "settingsTab": "Settings",
     "titleCount": "AGENT HUDDLE · {{count}}",
+    "location": {
+      "title": "Location",
+      "crew": "{{count}} here",
+      "off": "off",
+      "needsYou": "{{count}} waiting for you"
+    },
     "openApp": "Back to the full app",
     "openAppShort": "Open app",
     "expand": "Expand",

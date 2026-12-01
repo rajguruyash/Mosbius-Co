@@ -23,8 +23,8 @@ import type { ModelCatalog } from '../shared/modelCatalogPayload';
 export type { ModelCatalog, CatalogModel } from '../shared/modelCatalogPayload';
 import type { HookEvent } from '../shared/hookEvents';
 export type { HookEvent } from '../shared/hookEvents';
-import type { HuddleState, RosterAgent } from '../shared/huddle';
-export type { HuddleState, HuddleAgentView, RosterAgent } from '../shared/huddle';
+import type { HuddleState, LocationView, RosterAgent } from '../shared/huddle';
+export type { HuddleState, HuddleAgentView, LocationView, RosterAgent } from '../shared/huddle';
 import type { NotificationPrefs, NotificationPrefsPatch, NotificationRecord } from '../shared/notifications';
 export type { NotificationPrefs, NotificationPrefsPatch, NotificationRecord } from '../shared/notifications';
 import type { NotifySnapshot } from '../main/notifyService';
@@ -1561,8 +1561,8 @@ const api = {
   huddleEnter: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('huddle:enter'),
   /** Leave the Huddle and bring this window back. */
   huddleExit: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('huddle:exit'),
-  /** Tell the main process who is on the floor. One-way; sent whenever the roster changes. */
-  huddlePublishRoster: (roster: RosterAgent[]): void => ipcRenderer.send('huddle:publishRoster', roster),
+  /** Tell the main process who is on the floor, and the locations it has and the one it is on. One-way; sent whenever either changes. */
+  huddlePublishRoster: (roster: RosterAgent[], locations?: LocationView | null): void => ipcRenderer.send('huddle:publishRoster', roster, locations ?? null),
   huddleState: (): Promise<HuddleState | null> => ipcRenderer.invoke('huddle:getState'),
   onHuddleState: (cb: (s: HuddleState) => void): (() => void) => {
     const listener = (_e: IpcRendererEvent, payload: HuddleState) => cb(payload);

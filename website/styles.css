@@ -249,6 +249,82 @@ section { padding: 64px 0; position: relative; overflow: hidden; }
 .room-note h3 { margin: 0; }
 .room-note p { margin: 0; font-size: 14px; max-width: 60ch; }
 
+/* ─── a crew for every room: the agent row and the Huddle under the room ─── */
+
+/* The room and its crew side by side where there is room for it, so the whole of what a visitor does (add someone, give them
+   work, watch them) is on screen at once; stacked, the crew under the room, on a tablet or a phone. */
+.places-grid { display: grid; gap: 20px; grid-template-columns: minmax(0, 1fr); align-items: start; }
+@media (min-width: 1000px) {
+  .places-grid { grid-template-columns: minmax(0, 1.7fr) minmax(300px, 1fr); }
+  .places-grid .crew-card, .places-grid .crew-additem { flex-basis: 100%; max-width: none; }
+}
+.crew { display: grid; gap: 12px; }
+.crew[hidden], .crew-huddle[hidden] { display: none; }
+.crew-head { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; justify-content: space-between; }
+.crew-head h3 { margin: 0; font-family: var(--pixel); font-size: 11px; letter-spacing: .4px; }
+.crew-actions { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; }
+.crew-reset {
+  font: inherit; font-size: 14px; color: var(--blue-ink); background: none; border: 0; padding: 8px 2px;
+  text-decoration: underline; cursor: pointer;
+}
+.crew-reset:focus-visible, .crew-go:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
+
+.crew-row { display: flex; flex-wrap: wrap; gap: 12px; align-items: stretch; }
+.crew-card {
+  display: flex; align-items: center; gap: 10px; flex: 1 1 230px; max-width: 320px; min-width: 0; padding: 10px 12px;
+  background: var(--paper); border: 2px solid var(--ink); box-shadow: 4px 4px 0 var(--navy);
+}
+.crew-card[data-state='work'] { background: var(--cream); border-color: var(--blue-ink); }
+.crew-face { width: 36px; height: 56px; flex: none; image-rendering: pixelated; }
+.crew-who { display: grid; gap: 4px; min-width: 0; flex: 1; }
+.crew-line { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.crew-name { font-family: var(--pixel); font-size: 10px; }
+.crew-tag { font-family: var(--pixel); font-size: 7px; padding: 2px 4px; background: var(--yellow); border: 1px solid var(--ink); }
+.crew-doing { font-size: 13px; line-height: 1.35; color: #332e3a; overflow-wrap: anywhere; }
+.crew-work {
+  flex: none; font-family: var(--pixel); font-size: 8px; letter-spacing: .3px; padding: 8px 9px; cursor: pointer;
+  background: var(--yellow); color: var(--ink); border: 2px solid var(--ink); box-shadow: 2px 2px 0 var(--navy);
+}
+.crew-card[data-state='work'] .crew-work { background: var(--paper); }
+.crew-work:hover, .crew-work:focus-visible { transform: translate(1px, 1px); box-shadow: 1px 1px 0 var(--navy); }
+.crew-additem { display: flex; flex: 1 1 170px; max-width: 220px; }
+.crew-add {
+  flex: 1; min-height: 76px; padding: 10px 14px; cursor: pointer;
+  font-family: var(--pixel); font-size: 9px; letter-spacing: .3px; color: var(--ink);
+  background: transparent; border: 2px dashed var(--navy);
+}
+.crew-add:hover:not(:disabled), .crew-add:focus-visible { background: var(--cream); border-style: solid; }
+.crew-add:disabled { opacity: .6; cursor: not-allowed; }
+.crew-status { min-height: 1.5em; margin: 0; font-size: 14px; color: #241f2b; }
+
+.crew-huddle { max-width: 600px; }
+.crew-locs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.crew-chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 6px 8px; cursor: pointer;
+  font-family: var(--pixel); font-size: 8px; letter-spacing: .2px; color: var(--ink);
+  background: var(--paper); border: 2px solid var(--navy);
+}
+.crew-chip[data-state='off'] { opacity: .55; }
+.crew-chip[aria-pressed='true'] { opacity: 1; background: var(--navy); color: var(--cream); }
+.crew-chip:hover, .crew-chip:focus-visible { opacity: 1; background: var(--cream); color: var(--ink); }
+.crew-chip[aria-pressed='true']:hover, .crew-chip[aria-pressed='true']:focus-visible { background: var(--navy); color: var(--cream); }
+.crew-chip-n { min-width: 14px; padding: 1px 3px; text-align: center; font-size: 7px; color: var(--ink); background: var(--yellow); border: 1px solid var(--ink); }
+.crew-viewing { margin: 0 0 10px; font-size: 14px; }
+.crew-viewing:empty { display: none; }
+.crew-go { font: inherit; font-size: 14px; color: var(--blue-ink); background: none; border: 0; padding: 0; text-decoration: underline; cursor: pointer; }
+.crew-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.crew-item { display: flex; align-items: center; gap: 10px; padding: 8px 10px; background: #fff; border: 2px solid var(--ink); }
+.crew-item[data-state='work'] { background: var(--cream); }
+.crew-item-body { display: grid; gap: 3px; min-width: 0; }
+.crew-item-top { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.crew-state { font-size: 12px; padding: 1px 6px; border: 1px solid var(--navy); background: var(--paper); }
+.crew-item[data-state='work'] .crew-state { background: var(--yellow); border-color: var(--ink); }
+.crew-item-text { font-size: 14px; color: #332e3a; overflow-wrap: anywhere; }
+
+@media (max-width: 560px) {
+  .crew-card, .crew-additem { flex-basis: 100%; max-width: none; }
+}
+
 /* ─── spawn demo ────────────────────────────────────────────────────────── */
 
 .demo { display: grid; gap: 18px; grid-template-columns: minmax(0, 1.6fr) minmax(250px, 1fr); align-items: start; }

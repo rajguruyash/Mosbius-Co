@@ -109,17 +109,17 @@ test('the homepage is a product page: its sections, its three agents, its calls 
   const agents = [...html.matchAll(/<article class="agent-card">[\s\S]*?<h3>([^<]+)<\/h3>/g)].map((m) => m[1]);
   assert.deepEqual(agents, ['Claude Code', 'OpenAI Codex', 'Google Gemini CLI']);
   assert.match(html, /Works with Claude Code, OpenAI Codex and Google Gemini CLI\. You only need one\./);
-  // the download buttons open each release's own page on GitHub (macOS is tagged v1.1.0, its Windows installer v1.1.0.0), and README.md gives the same pages
+  // the download buttons open each release's own page on GitHub (macOS is tagged v1.1.1, its Windows installer v1.1.0.1), and README.md gives the same pages
   const releasePages = [...html.matchAll(/href="(https:\/\/github\.com\/rajguruyash\/Mosbius-Co\/releases\/tag\/[^"]+)"/g)].map((m) => m[1]);
   assert.ok(releasePages.length >= 4, 'the hero and the download section each have a button for macOS and one for Windows');
   const readme = read('README.md');
   for (const url of releasePages) assert.ok(readme.includes(url), `${url} is not a release page README.md gives`);
-  assert.deepEqual([...new Set(releasePages)].map((u) => u.split('/').pop()).sort(), ['v1.1.0', 'v1.1.0.0']);
+  assert.deepEqual([...new Set(releasePages)].map((u) => u.split('/').pop()).sort(), ['v1.1.0.1', 'v1.1.1']);
   assert.equal(/releases\/download\//.test(html), false, 'a button opens a release page, not a file');
   // this release is for macOS on Apple silicon and Windows, and the page says so, and that the Windows installer is new
   assert.match(html, /Download for macOS/);
   assert.match(html, /Download for Windows/);
-  assert.match(html, /Version 1\.1\.0, the Huddle release, is for macOS on Apple silicon and Windows \(64-bit\)\./);
+  assert.match(html, /Version 1\.1\.1 is for macOS on Apple silicon, and Windows \(64-bit\) has its own installer, numbered 1\.1\.0\.1\./);
   assert.match(html, /The Windows installer is new and has not been tried on a real Windows computer yet\./);
   assert.match(html, /Intel Macs and Linux are not part of this release/);
   // the disclaimer and one credit stay

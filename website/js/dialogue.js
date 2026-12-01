@@ -110,6 +110,23 @@ window.M = window.M || {};
     carl: { catch: ['What will it be?'], idle: ['Tab is open.'], room: { maclarens: 'Usual?' } },
     arthur: { catch: ['My office. Now.'], idle: ['Where are we on this?'], room: { gnb: 'Is it done?' } },
     ranjit: { catch: ['Get in!'], idle: ['I know a shortcut.'] },
+    // The agents you can add to a room: a few short lines each, so nobody borrows another character's catchphrase.
+    tracy: {
+      catch: ['Hello there.'], idle: ['Reporting in.', 'Ready when you are.'],
+      code: ['Checking it against the notes.', 'One careful pass.', 'Almost there.'],
+    },
+    penny: {
+      catch: ['Hey, you.'], idle: ['Ready when you are.', 'Just say the word.'],
+      code: ['Bear with me.', 'This part is fiddly.', 'Nearly done.'],
+    },
+    luke: {
+      catch: ['Hi, I am new.'], idle: ['What should I pick up?', 'Happy to help.'],
+      code: ['Learning as I go.', 'Reading the code first.', 'That worked!'],
+    },
+    wendy: {
+      catch: ['Hello!'], idle: ['Anything I can take?', 'Standing by.'],
+      code: ['On it.', 'Taking this one.', 'Done in a moment.'],
+    },
   };
 
   const used = new Map();

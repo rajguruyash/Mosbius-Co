@@ -1,5 +1,3 @@
-- **Huddle:** a small floating window for every agent.
-- **Notifications** you can act on: approve, answer, restart.
-- **Chat and terminal** for any agent, from the Huddle.
-- **A sound** for each kind of event.
-- **Pause, resume, stop** and message agents.
+- **A crew for every location:** the agent row and the Huddle show the agents of the location you are in.
+- **Huddle buttons:** look at any location's agents, on or off.
+- **Follows you:** change location and the Huddle comes along.

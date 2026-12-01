@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Mosbius &amp; Co — your coding story starts here</title>
-<meta name="description" content="Mosbius &amp; Co is a desktop app that runs the coding agents already on your machine as a crew, in a pixel-art office. Free and open source. Version 1.1.0, the Huddle release, is for macOS on Apple silicon and Windows.">
+<meta name="description" content="Mosbius &amp; Co is a desktop app that runs the coding agents already on your machine as a crew, in a pixel-art office. Free and open source. Version 1.1.1 is for macOS on Apple silicon and Windows.">
 <meta property="og:title" content="Mosbius &amp; Co">
 <meta property="og:description" content="Run the coding agents already on your machine as a crew, in one pixel-art office.">
 <meta property="og:type" content="website">
@@ -49,15 +49,15 @@
       crew, across <!--gen:locations-word-->seven<!--/gen--> rooms you can switch between. Free and open source.
     </p>
     <div class="actions">
-      <a class="btn btn-primary" href="https://github.com/rajguruyash/Mosbius-Co/releases/tag/v1.1.0">Download for macOS</a>
-      <a class="btn btn-primary" href="https://github.com/rajguruyash/Mosbius-Co/releases/tag/v1.1.0.0">Download for Windows</a>
+      <a class="btn btn-primary" href="https://github.com/rajguruyash/Mosbius-Co/releases/tag/v1.1.1">Download for macOS</a>
+      <a class="btn btn-primary" href="https://github.com/rajguruyash/Mosbius-Co/releases/tag/v1.1.0.1">Download for Windows</a>
       <a class="btn btn-ghost" href="https://github.com/rajguruyash/Mosbius-Co">View on GitHub</a>
     </div>
     <p class="hero-note">
       Works with Claude Code, OpenAI Codex and Google Gemini CLI. You only need one.
     </p>
     <p class="hero-note">
-      New in 1.1.0: <a href="#huddle">the Huddle</a>, a small window that keeps every agent within reach. For macOS on Apple silicon and Windows.
+      New in 1.1.1: <a href="#places">a crew for every location</a>. The agent row and the Huddle show the agents of the room you are in. For macOS on Apple silicon and Windows.
     </p>
   </div>
 
@@ -135,16 +135,42 @@
       <h2>Every room is a workspace.</h2>
       <p>
         Rooftop parties, the booth at MacLaren's, the boardroom at GNB. Every room from the
-        show is its own workspace with its own boss and crew. Pick one and see who is in.
+        show is its own workspace with its own boss and crew. Pick a room and see who is in. Add
+        an agent, give it some work, then go to another room: each one keeps its own crew, and the
+        Huddle shows one room at a time.
       </p>
     </div>
 
     <div class="tabs" role="tablist" aria-label="Locations" id="room-tabs"></div>
 
-    <div class="stage room-frame" id="room-stage">
-      <canvas id="room-canvas" role="img" aria-label="Pixel-art room with characters moving around in it."></canvas>
-      <div class="bubbles" id="room-bubbles" aria-live="polite"></div>
+    <div class="places-grid">
+      <div class="stage room-frame" id="room-stage">
+        <canvas id="room-canvas" role="img" aria-label="Pixel-art room with characters moving around in it."></canvas>
+        <div class="bubbles" id="room-bubbles" aria-live="polite"></div>
+      </div>
+
+      <!-- the crew of the room beside it: the agent row and the Huddle, filled in by js/crew.js -->
+      <div class="crew" id="room-crew" hidden>
+        <div class="crew-head">
+          <h3 id="crew-title">Crew at Ted's Place</h3>
+          <div class="crew-actions">
+            <button type="button" class="btn crew-huddle-toggle" id="crew-huddle-toggle" aria-expanded="false" aria-controls="crew-huddle">Open the Huddle</button>
+            <button type="button" class="crew-reset" id="crew-reset">Start over</button>
+          </div>
+        </div>
+        <div class="crew-row" id="crew-row" role="list" aria-label="Agents in this room"></div>
+        <p class="crew-status" id="crew-status" role="status" aria-live="polite"></p>
+        <div class="panel crew-huddle" id="crew-huddle" hidden>
+          <div class="panel-head"><span class="led"></span><span id="crew-huddle-title">AGENT HUDDLE</span></div>
+          <div class="panel-body">
+            <nav class="crew-locs" id="crew-locs" aria-label="Room"></nav>
+            <p class="crew-viewing" id="crew-viewing"></p>
+            <ul class="crew-list" id="crew-list"></ul>
+          </div>
+        </div>
+      </div>
     </div>
+
     <div class="room-note">
       <h3 id="room-title">Ted's Place</h3>
       <p id="room-blurb"></p>
@@ -377,11 +403,11 @@
     <div class="section-head">
       <span class="kicker"><span class="dot"></span>GET IT</span>
       <h2>Your office is waiting.</h2>
-      <p>Free and open source. Version 1.1.0, the Huddle release, is for macOS on Apple silicon and Windows (64-bit).</p>
+      <p>Free and open source. Version 1.1.1 is for macOS on Apple silicon, and Windows (64-bit) has its own installer, numbered 1.1.0.1.</p>
     </div>
     <div class="actions">
-      <a class="btn btn-primary" href="https://github.com/rajguruyash/Mosbius-Co/releases/tag/v1.1.0">macOS — Apple silicon</a>
-      <a class="btn btn-primary" href="https://github.com/rajguruyash/Mosbius-Co/releases/tag/v1.1.0.0">Windows — 64-bit</a>
+      <a class="btn btn-primary" href="https://github.com/rajguruyash/Mosbius-Co/releases/tag/v1.1.1">macOS — Apple silicon</a>
+      <a class="btn btn-primary" href="https://github.com/rajguruyash/Mosbius-Co/releases/tag/v1.1.0.1">Windows — 64-bit</a>
       <a class="btn" href="releases.html">All releases</a>
     </div>
     <p class="fine">Each button opens that release's page on GitHub, where the installer is. Intel Macs and Linux are not part of this release.
@@ -422,6 +448,7 @@
 <script src="js/hero.js"></script>
 <script src="js/spawn.js"></script>
 <script src="js/locations.js"></script>
+<script src="js/crew.js"></script>
 <script src="js/cinema.js"></script>
 <script src="js/integrations.js"></script>
 <script src="js/ecosystem.js"></script>

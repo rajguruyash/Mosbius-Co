@@ -2013,7 +2013,10 @@ export function OfficeFloor() {
         if (s.selectedId !== lastSelected) {
           lastSelected = s.selectedId;
           const rt = s.selectedId ? runtimes.get(s.selectedId) : undefined;
-          if (rt) {
+          // Not when the selection moved because the crew moved to another base (it moves to that base's boss, see
+          // setHqLocation): this scene is about to be replaced by the new base's, and looking at where ITS characters stand
+          // would frame the base the crew has just left.
+          if (rt && s.hqLocation === prev.hqLocation) {
             const p = rt.character.getPixelPosition();
             const loc = locationAt(p.x, p.y);
             if (loc && loc !== s.floorLocation) useStore.getState().setFloorLocation(loc);

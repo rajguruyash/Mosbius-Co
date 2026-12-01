@@ -30,7 +30,7 @@ import { createDesktopPort, createNotifyStore, createSoundPort, openSystemNotifi
 import { NotificationService, type NotifySnapshot } from './notifyService';
 import { clip, scrubText } from '../shared/agentActivity';
 import {
-  validateCommand, validateRoster, isAgentId,
+  validateCommand, validateRoster, validateLocationView, isAgentId,
   type CommandResult, type HuddleLevel, type HuddleModeState, type HuddleState
 } from '../shared/huddle';
 import { intentFromAccessDenied, intentFromHumanAsk, isSoundKind, sanitizePrefs, type NotificationPrefsPatch, type NotificationRecord } from '../shared/notifications';
@@ -312,7 +312,8 @@ export function setupHuddle(deps: HuddleSetupDeps): HuddleRuntime {
     getMainWindow: deps.getMainWindow,
     loadPrefs: () => deps.persist.getKv('huddle.prefs'),
     savePrefs: (p) => deps.persist.setKv('huddle.prefs', p),
-    agentCount: () => hub.state().agents.length,
+    agentCount: () => hub.visibleCount(),
+    hasLocations: () => hub.hasLocations(),
     onMode: () => { hub.refresh(); hub.flush(); },
     onClosed: (wc) => { deps.ptyManager.removeTapsFor(wc); }
   });
@@ -384,9 +385,10 @@ export function setupHuddle(deps: HuddleSetupDeps): HuddleRuntime {
 
   // the main window reports its roster, and answers commands
   const rosterSources = new Set<number>();
-  ipcMain.on('huddle:publishRoster', (evt, raw: unknown) => {
+  ipcMain.on('huddle:publishRoster', (evt, raw: unknown, rawLocations?: unknown) => {
     if (!fromMainPage(evt)) return;
     const id = evt.sender.id;
+    hub.setLocationView(id, validateLocationView(rawLocations));
     hub.setRoster(id, validateRoster(raw));
     if (!rosterSources.has(id)) {
       rosterSources.add(id);
@@ -421,6 +423,12 @@ export function setupHuddle(deps: HuddleSetupDeps): HuddleRuntime {
     if (level === 'agent' && !isAgentId(agentId)) return { ok: false, error: 'bad-agent' };
     huddleWindow.setLevel(level as HuddleLevel, level === 'agent' ? (agentId as string) : null);
     return { ok: true };
+  });
+  // The Huddle shows one location's agents at a time: the app's own, until a person picks another here.
+  ipcMain.handle('huddle:setLocation', (evt, id: unknown) => {
+    if (!fromHuddlePage(evt)) return FORBIDDEN;
+    if (id !== null && typeof id !== 'string') return { ok: false, error: 'bad-location' };
+    return hub.pickLocation(id) ? { ok: true } : { ok: false, error: 'unknown-location' };
   });
   ipcMain.handle('huddle:keyboard', (evt, on: unknown) => {
     if (!fromHuddlePage(evt)) return FORBIDDEN;

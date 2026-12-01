@@ -912,7 +912,16 @@ export const useStore = create<State>((set, get) => ({
   officeTheme: 'himym',
   floorLocation: 'apartment',
   hqLocation: 'apartment',
-  setHqLocation: (id) => set({ hqLocation: id }),
+  setHqLocation: (id) => set((s) => {
+    // The crew moved to another base. Whoever was selected stays selected only if they are on that base's roster; otherwise
+    // the base's boss is selected, so the Command Center never shows an agent the agent row no longer lists.
+    const sel = s.agents.find((a) => a.id === s.selectedId);
+    const stays = !sel || sel.isGod || (s.agentLocations[sel.id] || 'apartment') === id;
+    const boss = stays ? undefined : s.agents.find((a) => a.isGod);
+    if (!boss) return { hqLocation: id };
+    persistAgents(s.agents, boss.id);
+    return { hqLocation: id, selectedId: boss.id, ccTabRequest: null };
+  }),
   agentLocations: loadAgentLocations(),
   setAgentLocation: (agentId, locationId) => set((s) => {
     const next = { ...s.agentLocations, [agentId]: locationId };

@@ -7,6 +7,8 @@ import { useStore, type Agent } from '@/store/store';
 import { type HarnessConfig } from '@/store/config';
 import { useRestoreTeam } from '@/hooks/useRestoreTeam';
 import { useRtl } from '@/i18n/useDirection';
+import { rosterAt, shownAs } from '@shared/locationRoster';
+import { himymLocations } from '@/scene/office/locationInfo';
 
 export interface AgentStripProps {
   /** Needed to rebuild a spawn command when a restorable agent predates the
@@ -14,16 +16,19 @@ export interface AgentStripProps {
   config?: HarnessConfig | null;
 }
 
-const LOCATION_NAME: Record<string, string> = {
-  rooftop: 'Rooftop', apartment: 'Ted\u2019s place', maclarens: 'MacLaren\u2019s', gnb: 'GNB',
-  barney: 'Barney\u2019s', columbia: 'Columbia', lasertag: 'Laser tag',
-};
-
 export function AgentStrip({ config }: AgentStripProps) {
   const { t } = useTranslation();
   const rtl = useRtl();
   const agents = useStore(s => s.agents);
   const locs = useStore(s => s.agentLocations);
+  const officeTheme = useStore(s => s.officeTheme);
+  const hqLocation = useStore(s => s.hqLocation);
+  // Rosters are per location. This row is the location's boss (cast as the local one: Robin on the rooftop, Ted at Ted's
+  // place) and the agents added here, so switching location switches the row. Only the view is per location:
+  // sessions, terminals and tasks stay global, and an agent keeps working while you look somewhere else.
+  const locations = officeTheme === 'himym' ? himymLocations() : null;
+  const bossHere = locations?.find((l) => l.id === hqLocation)?.boss;
+  const roster = locations ? rosterAt(agents, locs, hqLocation) : agents;
   const restorableAgents = useStore(s => s.restorableAgents);
   const selectedId = useStore(s => s.selectedId);
   const select = useStore(s => s.select);
@@ -102,7 +107,7 @@ export function AgentStrip({ config }: AgentStripProps) {
       minHeight: 112,
       alignItems: 'center'
     }}>
-      {agents.map(a => (
+      {roster.map(a => (
         // Draggable wrapper: reorder the roster by dragging one card onto another.
         // Native HTML5 DnD (no dep). A plain click still selects — a drag only
         // starts on movement — so AgentCard's onClick is unaffected.
@@ -139,12 +144,12 @@ export function AgentStrip({ config }: AgentStripProps) {
         >
           <AgentCard
             draggable
-            name={a.name}
-            character={a.character}
+            name={shownAs(a, bossHere).name}
+            character={shownAs(a, bossHere).character}
             accent={a.accent}
             status={a.status}
             ptyId={a.ptyId}
-            project={a.isGod ? a.project : `${LOCATION_NAME[locs[a.id] ?? 'apartment'] ?? 'Ted\u2019s place'}${a.project ? ' · ' + a.project : ''}`}
+            project={a.project}
             action={a.action}
             progress={a.progress}
             contextTokens={a.contextTokens}
@@ -152,7 +157,8 @@ export function AgentStrip({ config }: AgentStripProps) {
             selected={a.id === selectedId}
             isGod={a.isGod}
             onClick={() => select(a.id)}
-            onRename={(name) => renameAgent(a.id, name)}
+            // the boss wears the local boss's name here, so a rename would change something this row does not show
+            onRename={a.isGod && bossHere ? undefined : (name) => renameAgent(a.id, name)}
             doingCount={doingByAgent[a.id]?.length ?? 0}
             onTaskNoteClick={() => {
               const first = doingByAgent[a.id]?.[0];

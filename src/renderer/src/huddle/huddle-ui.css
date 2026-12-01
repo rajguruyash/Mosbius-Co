@@ -24,6 +24,24 @@
 .hd-hbtn:hover { background: var(--cth-cream-300); }
 .hd-hbtn:focus-visible, .hd-btn:focus-visible, .hd-card:focus-visible, .hd-tab:focus-visible { outline: 2px solid var(--cth-lilac); outline-offset: 1px; }
 .hd-open-app-text { font-size: 12px; }
+
+/* The location row: one numbered button per location, like the floor's tabs. The one being shown is filled, a location nobody was
+   added to is dimmed, and a dot marks one where somebody is waiting for a person. It is 32px, which the compact window allows for. */
+.hd-locs { display: flex; align-items: center; gap: 8px; height: 32px; min-height: 32px; box-sizing: border-box; padding: 0 8px 0 10px;
+  border-bottom: 1px solid var(--cth-ink-100); background: var(--cth-cream-100); }
+.hd-locs-name { flex: 1; min-width: 0; font-family: var(--cth-font-display); font-size: 8px; line-height: 12px; letter-spacing: 0.3px; text-transform: uppercase;
+  color: var(--cth-ink-900); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hd-locs-chips { display: inline-flex; gap: 3px; }
+.hd-loc { position: relative; width: 22px; height: 22px; padding: 0; border: none; border-radius: 2px; cursor: pointer; text-align: center;
+  font-family: var(--cth-font-display); font-size: 8px; line-height: 22px; color: var(--cth-ink-900);
+  background: var(--cth-paper-100); box-shadow: inset 0 0 0 1px var(--cth-ink-300); }
+.hd-loc:hover { background: var(--cth-cream-300); }
+.hd-loc:focus-visible { outline: 2px solid var(--cth-lilac); outline-offset: 1px; }
+.hd-loc-off { color: var(--cth-ink-500); opacity: 0.5; }
+.hd-loc-view { background: var(--cth-ink-900); color: var(--cth-cream-50); opacity: 1; box-shadow: none; }
+.hd-loc-view:hover { background: var(--cth-ink-900); }
+.hd-loc-asking::after { content: ''; position: absolute; top: -3px; right: -3px; width: 7px; height: 7px; border-radius: 50%;
+  background: var(--cth-coral); box-shadow: 0 0 0 1px var(--cth-cream-100); }
 .hd-badge { position: absolute; top: -5px; right: -5px; min-width: 15px; height: 15px; padding: 0 3px; border-radius: 8px; background: var(--cth-ink-500); color: var(--cth-cream-50); font-size: 10px; line-height: 15px; text-align: center; }
 .hd-badge-pending { background: var(--cth-coral); color: #fff; }
 .hd-bell-pending { box-shadow: inset 0 0 0 1px var(--cth-coral); }

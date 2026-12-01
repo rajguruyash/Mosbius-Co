@@ -1211,6 +1211,103 @@ scenarios.version = async function () {
   await app.close();
 };
 
+// ── locations: every location has its own agents, in the row under the floor and in the Huddle ────────────────────────────────
+//
+// The walk-through this was made for. The rooftop shows its own default agent, Robin, and Marshall is added there; Ted's place shows its
+// own, Ted, and Lily and Tracy are added; back on the rooftop it is Robin and Marshall and no one else. The Huddle shows one location's
+// agents at a time, with a button for each location; a location nobody was added to is off; and it follows the app when the app moves.
+const NAMES_IN_ROW = '(ted|robin|carl|arthur|barney|marshall|lily|tracy)';
+/** The agents in the row under the floor, in order, by the name on each card (lower case). */
+const rowOf = (app) => app.main.ev(`[...document.querySelectorAll('div[draggable="true"]')].filter((d) => !d.parentElement.closest('div[draggable="true"]')).map((d) => { const m = /\\b${NAMES_IN_ROW}\\b/i.exec(d.innerText || ''); return m ? m[1].toLowerCase() : '?'; })`);
+/** Go to a location by its tab (1 is the rooftop, 7 laser tag) and wait for the row to be that location's, led by its boss. */
+async function goTo(app, tab, boss) {
+  await app.main.click(`button[title$="(${tab})"]`);
+  try {
+    await waitFor(async () => (await rowOf(app))[0] === boss && (await floorTab(app)) === tab, 30_000, `the row to be ${boss}'s and the floor on tab ${tab}`);
+  } catch (e) {
+    info.stuck = { tab, boss, row: await rowOf(app), floorTab: await floorTab(app), shot: await app.main.shot(`locations-stuck-tab-${tab}`) };
+    console.log(`  (stuck: ${JSON.stringify(info.stuck)})`);
+    throw e;
+  }
+  await sleep(500);
+}
+/** Which of the floor's location tabs is lit (1 is the rooftop): the tab the floor is on, whatever the row under it says. */
+const floorTab = (app) => app.main.ev(`(() => { const on = [...document.querySelectorAll('button[title]')].find((b) => /\\(\\d\\)$/.test(b.title) && getComputedStyle(b).backgroundColor === 'rgb(255, 217, 61)'); return on ? Number(/\\((\\d)\\)$/.exec(on.title)[1]) : null; })()`);
+
+scenarios.locations = async function () {
+  seedConfig();
+  const app = await launch();
+  await waitFor(async () => (await app.ptys()).length >= 1, 60_000, 'the orchestrator');
+  const row = async () => (await rowOf(app)).join(', ');
+  await waitFor(async () => (await rowOf(app))[0] === 'ted', 30_000, 'Ted at Ted\'s place');
+  check('locations', 'at Ted\'s place the row is its default agent, Ted, and no one else', (await row()) === 'ted', await row());
+  info.locations1 = await app.main.shot('locations-1-teds-place-default');
+
+  await goTo(app, 1, 'robin');
+  check('locations', 'on the rooftop the row is its own default agent, Robin, not everyone', (await row()) === 'robin', await row());
+  await addAgent(app, 'Marshall');
+  await waitFor(async () => (await rowOf(app)).includes('marshall'), 30_000, 'Marshall in the rooftop row');
+  check('locations', 'Marshall, added on the rooftop, is in its row beside Robin', (await row()) === 'robin, marshall', await row());
+  info.locations2 = await app.main.shot('locations-2-rooftop-robin-marshall');
+
+  await goTo(app, 2, 'ted');
+  check('locations', 'back at Ted\'s place the row is only Ted, and Marshall is not there', (await row()) === 'ted', await row());
+  await addAgent(app, 'Lily');
+  await addAgent(app, 'Tracy');
+  await waitFor(async () => (await row()) === 'ted, lily, tracy', 30_000, 'Lily and Tracy in the Ted\'s place row');
+  check('locations', 'Lily and Tracy, added at Ted\'s place, join Ted there', (await row()) === 'ted, lily, tracy', await row());
+  info.locations3 = await app.main.shot('locations-3-teds-place-ted-lily-tracy');
+
+  await goTo(app, 1, 'robin');
+  check('locations', 'and on the rooftop again it is Robin and Marshall, and no one else', (await row()) === 'robin, marshall', await row());
+  await goTo(app, 4, 'arthur');
+  check('locations', 'a location nobody was added to has only its own boss: Arthur at GNB', (await row()) === 'arthur', await row());
+  const inHub = (await app.debug()).state.agents.length;
+  const procs = (await app.ptys()).length;
+  check('locations', 'only the view is per location: all four agents are still running, and there is still one boss', procs === 4 && inHub === 4, `${procs} processes, ${inHub} in the hub`);
+
+  // the Huddle, opened on the rooftop
+  await goTo(app, 1, 'robin');
+  await app.main.click('button', 'Huddle');
+  const h = await app.huddlePage();
+  const cards = () => h.ev(`[...document.querySelectorAll('.hd-card .hd-name')].map((n) => n.textContent.trim().toLowerCase())`);
+  const bar = () => h.ev(`(() => { const nav = document.querySelector('.hd-locs'); return nav ? { viewed: nav.dataset.viewed, name: nav.querySelector('.hd-locs-name')?.textContent ?? '', chips: [...nav.querySelectorAll('.hd-loc')].map((b) => b.dataset.loc + ':' + b.dataset.state + (b.classList.contains('hd-loc-view') ? '*' : '')) } : null; })()`);
+  const title = () => h.ev(`document.querySelector('.hd-title')?.textContent ?? ''`);
+  await waitFor(async () => (await cards()).length >= 2, 25_000, 'the Huddle\'s cards');
+  await sleep(700);
+  check('locations', 'the Huddle opens on the app\'s own location: the rooftop\'s agents, Robin and Marshall', (await cards()).join(', ') === 'robin, marshall', (await cards()).join(', '));
+  const b0 = await bar();
+  check('locations', 'it has a button for each of the seven locations, with the rooftop shown', !!b0 && b0.chips.length === 7 && b0.viewed === 'rooftop' && b0.name === 'Rooftop', JSON.stringify(b0));
+  check('locations', 'Ted\'s place is on (people were added there) and every location nobody was added to is off', JSON.stringify(b0?.chips) === JSON.stringify(['rooftop:on*', 'apartment:on', 'maclarens:off', 'gnb:off', 'barney:off', 'columbia:off', 'lasertag:off']), JSON.stringify(b0?.chips));
+  check('locations', 'the title counts the agents on show (two), not everyone (four)', /· 2$/.test(await title()), await title());
+  info.locations4 = await h.shot('locations-4-huddle-rooftop');
+
+  // pick Ted's place in the Huddle
+  await h.click('.hd-loc[data-loc="apartment"]');
+  await waitFor(async () => (await cards()).join(', ') === 'ted, lily, tracy', 20_000, 'Ted\'s place in the Huddle');
+  const b1 = await bar();
+  check('locations', 'picking Ted\'s place shows its agents, Ted, Lily and Tracy, and the button for it is the one filled in', (await cards()).join(', ') === 'ted, lily, tracy' && b1?.viewed === 'apartment' && b1.chips.includes('apartment:on*'), JSON.stringify(b1));
+  check('locations', 'the title now counts three', /· 3$/.test(await title()), await title());
+  check('locations', 'the app itself did not move: its row is still the rooftop\'s', (await row()) === 'robin, marshall', await row());
+  await sleep(900);
+  const fit = await h.ev(`(() => { const l = document.querySelector('.hd-list'); return { scroll: l.scrollHeight, client: l.clientHeight, window: window.innerHeight }; })()`);
+  check('locations', 'the compact window is the right height for what it shows, with its location row: nothing to scroll', fit.scroll <= fit.client + 1, JSON.stringify(fit));
+  info.locations5 = await h.shot('locations-5-huddle-teds-place');
+
+  // a location with nobody in it
+  await h.click('.hd-loc[data-loc="lasertag"]');
+  await waitFor(async () => (await cards()).join(', ') === 'barney', 20_000, 'Laser tag in the Huddle');
+  check('locations', 'an off location shows only its own boss: Barney at Laser tag', (await cards()).join(', ') === 'barney' && /· 1$/.test(await title()), `${(await cards()).join(', ')} | ${await title()}`);
+
+  // the app moves to another location: the Huddle follows it again
+  await app.main.click('button[title$="(4)"]');
+  await waitFor(async () => (await bar())?.viewed === 'gnb', 30_000, 'the Huddle to follow the app to GNB');
+  check('locations', 'when the app moves to GNB the Huddle follows it, and shows GNB\'s own boss, Arthur', (await cards()).join(', ') === 'arthur', (await cards()).join(', '));
+  info.locations6 = await h.shot('locations-6-huddle-follows-gnb');
+  h.close();
+  await app.close();
+};
+
 // ── media: the pictures and videos the README and the website show ────────────────────────────────────────────────────
 //
 //   node tools/huddle-validate.cjs --only media --packaged "<the app's executable>" --out <a scratch folder>
@@ -1297,7 +1394,7 @@ const POINTER = `(() => {
 })()`;
 
 /** Glide the pointer to a button and click it for real, without scrolling anything on the way. */
-async function demoClick(page, selector, text) {
+async function demoClick(page, selector, text, { before } = {}) {
   const pos = await page.ev(`(() => {
     const sel = ${JSON.stringify(selector)}, text = ${JSON.stringify(text ?? null)};
     const els = [...document.querySelectorAll(sel)].filter((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
@@ -1312,6 +1409,7 @@ async function demoClick(page, selector, text) {
   await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pos.x, y: pos.y });
   await sleep(260);
   await page.ev(`window.__demoRipple(${pos.x}, ${pos.y})`);
+  if (before) await before();
   for (const type of ['mousePressed', 'mouseReleased']) await page.send('Input.dispatchMouseEvent', { type, x: pos.x, y: pos.y, button: 'left', clickCount: 1 });
   await sleep(300);
 }
@@ -1836,9 +1934,472 @@ scenarios.desktop = async function () {
   info.media = [...(info.media ?? []), ...done.map((f) => path.relative(ROOT, f))];
 };
 
+// ── the team test ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+// An orchestrator and three workers on four different models, doing a small job together, filmed the way the Huddle is.
+//
+//   node tools/huddle-validate.cjs --only team --out <folder>                  a free practice run: the test program stands in for every agent, no model is called
+//   node tools/huddle-validate.cjs --only team --real --out <folder>           the real thing: real Claude agents on four models, which spends some of your quota
+//   node tools/huddle-validate.cjs --only team --from-frames <folder> --out .. the video again, from the pictures an earlier run kept (--keep-frames)
+//
+// What it looks for is what a person would want to know: that the orchestrator hands each worker its own job through the hive, that each
+// worker really ran on the model it was given, that the work lands, and that the orchestrator looks at it before it says it is done. It
+// stops by itself when the work is done, after --minutes (25), or when the spend the app counts passes --budget-usd (6).
+
+/** The Claude command to run: the one on the path if it works, else the copy inside the Claude desktop app. */
+function findClaude() {
+  const home = os.homedir();
+  for (const p of ['/opt/homebrew/bin/claude', '/usr/local/bin/claude', path.join(home, '.local', 'bin', 'claude'), path.join(home, '.claude', 'local', 'claude')]) {
+    if (!fs.existsSync(p)) continue;
+    try { execFileSync(p, ['--version'], { stdio: 'pipe', timeout: 30_000 }); return p; } catch { /* a half-installed one */ }
+  }
+  const base = path.join(home, 'Library', 'Application Support', 'Claude', 'claude-code');
+  try {
+    for (const v of fs.readdirSync(base).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))) {
+      for (const h of fs.readdirSync(path.join(base, v))) {
+        const p = path.join(base, v, h, 'claude.app', 'Contents', 'MacOS', 'claude');
+        if (fs.existsSync(p)) return p;
+      }
+    }
+  } catch { /* no desktop app */ }
+  return null;
+}
+
+/** Type into the field that has the focus, a few letters at a time. */
+async function typeInto(page, text, { chunk = 7, ms = 28 } = {}) {
+  for (let i = 0; i < text.length; i += chunk) { await page.send('Input.insertText', { text: text.slice(i, i + chunk) }); await sleep(ms); }
+}
+
+/** The pointer goes to the Huddle card of the agent with exactly this name, and clicks it. */
+async function demoClickCard(h, name) {
+  const ok = await h.ev(`(() => {
+    for (const c of document.querySelectorAll('[data-demo-target]')) c.removeAttribute('data-demo-target');
+    const c = [...document.querySelectorAll('.hd-card')].find((x) => (x.querySelector('.hd-name')?.textContent ?? '').trim() === ${JSON.stringify(name)});
+    if (!c) return false;
+    c.setAttribute('data-demo-target', '1');
+    return true;
+  })()`);
+  if (!ok) throw new Error(`no Huddle card for ${name}`);
+  await demoClick(h, '[data-demo-target="1"]', null);
+}
+
+scenarios.team = async function () {
+  const { composeTeamVideo } = require('./team-video.cjs');
+  const REAL = argv.includes('--real');
+  const FROM = flag('--from-frames');
+  const MINUTES = Number(flag('--minutes', REAL ? 25 : 1.2));
+  const BUDGET = Number(flag('--budget-usd', 6));
+  const TOKEN_GUARD = Number(flag('--token-guard', 1_500_000));         // see usageNow()
+  const KEEP_FRAMES = argv.includes('--keep-frames');
+  const TEAM_OUT = path.join(OUT, 'team');
+  fs.mkdirSync(TEAM_OUT, { recursive: true });
+  const VW = 1060, VH = 690;                                            // the app's window, as the video shows it
+  const TEAM = [
+    { name: 'Ted', role: 'orchestrator', model: 'Claude Opus 5.5', id: 'claude-opus-5-5', effort: 'medium' },
+    { name: 'Marshall', role: 'backend and logic', model: 'Claude Sonnet 5.5', id: 'claude-sonnet-5-5', effort: 'low' },
+    { name: 'Lily', role: 'design', model: 'Claude Sonnet 4.6', id: 'claude-sonnet-4-6', effort: 'low' },
+    { name: 'Tracy', role: 'testing and helping', model: 'Claude Haiku 5.5', id: 'claude-haiku-5-5', effort: 'low' }
+  ];
+  const WORKERS = TEAM.slice(1).map((m) => m.name);
+  const named = (m) => ({ name: m.name, role: m.role, model: REAL ? m.model : 'a test program, no model' });
+  const testWords = (run) => { const n = (k) => Number(new RegExp(`# ${k} (\\d+)`).exec(run)?.[1] ?? NaN); const all = n('tests'), ok = n('pass'); return Number.isFinite(all) && Number.isFinite(ok) ? `${ok} of ${all} pass${all - ok ? `, ${all - ok} do not` : ''}` : run; };
+  const mmss = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; };
+
+  if (FROM) {                                                           // the video again, from pictures kept by an earlier run
+    const dir = path.resolve(FROM);
+    const kept = JSON.parse(fs.readFileSync(path.join(dir, 'team-frames.json'), 'utf8'));
+    kept.frames = kept.frames.map((f) => ({ ...f, file: path.join(dir, path.basename(f.file)) }));
+    const done = composeTeamVideo({ ...kept, dir: path.join(TMP, 'team-video'), outDir: TEAM_OUT });
+    check('team', 'the video was made from the kept pictures', fs.existsSync(done.mp4) && fs.statSync(done.mp4).size > 20_000, `${done.seconds} s, ${Math.round(fs.statSync(done.mp4).size / 1024)} KB`);
+    return;
+  }
+
+  // ── what the agents run ──
+  const REAL_CLAUDE = path.join(TMP, 'real-bin', 'claude');
+  if (REAL) {
+    const found = findClaude();
+    if (!found) throw new Error('there is no working claude command on this machine');
+    fs.mkdirSync(path.dirname(REAL_CLAUDE), { recursive: true });
+    fs.symlinkSync(found, REAL_CLAUDE);
+    info.claude = found.replace(os.homedir(), '~');
+  }
+  // The real run works in folders under the repository, named by their real paths. Claude Code asks "do you trust this folder?" under a
+  // folder's REAL path (/private/var/... for anything in the temporary folder) and the app records the trust under the path it is given
+  // (/var/...), so in the temporary folder the orchestrator stopped at that question. They are short, too: a socket path has a length limit.
+  const BASE = REAL ? path.join(ROOT, 'evidence', 'team-test', `r${process.pid}`) : TMP;
+  const TEAM_WORK = path.join(BASE, 'w');                                // where the three workers work
+  const HIVE = path.join(BASE, 'h');                                     // the harness home: the orchestrator's folder
+  fs.mkdirSync(TEAM_WORK, { recursive: true });
+  fs.mkdirSync(HIVE, { recursive: true });
+  const HIVE_ROOT = path.join(HIVE, 'hive');                             // the hive itself, inside it: registry.json, fleet.json, the agents' inboxes
+  const commandFor = (m) => `${REAL_CLAUDE} --strict-mcp-config --effort ${m.effort} --model ${m.id} --permission-mode bypassPermissions`;
+  // The real run uses the person's own sign-in (so HOME is theirs), and a throwaway profile, hive folder and project folder for everything else.
+  seedConfig(REAL
+    ? { harnessHome: HIVE, defaultCommand: `${REAL_CLAUDE} --strict-mcp-config --effort ${TEAM[0].effort}`, godModel: TEAM[0].id, defaultModel: TEAM[3].id, autoMode: true, orchestratorMaySpawn: false, missions: [], semanticMemory: false, telemetryEnabled: false, registeredRepos: [TEAM_WORK] }
+    : { harnessHome: HIVE, registeredRepos: [TEAM_WORK] });
+  const demoDir = path.join(TMP, 'demo');
+  fs.mkdirSync(demoDir, { recursive: true });
+  const app = await launch({ width: VW, height: VH, env: REAL ? { HOME: os.homedir() } : { MOSBIUS_STANDIN_DEMO: demoDir } });
+
+  const readJson = (p) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return null; } };
+  const hiveEvents = () => { try { return fs.readFileSync(path.join(HIVE_ROOT, 'log.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch { return []; } };
+  const nameOfId = (id) => readJson(path.join(HIVE_ROOT, 'registry.json'))?.agents?.[id]?.name ?? id;
+  /** Every message the hive carried, from the files its router leaves in each agent's inbox and outbox. */
+  function collectMessages() {
+    const out = new Map();
+    const agentsDir = path.join(HIVE_ROOT, 'agents');
+    let ids = [];
+    try { ids = fs.readdirSync(agentsDir); } catch { /* none yet */ }
+    for (const id of ids) {
+      for (const sub of ['inbox', path.join('inbox', '.done'), 'outbox', path.join('outbox', '.done')]) {
+        let names = [];
+        try { names = fs.readdirSync(path.join(agentsDir, id, sub)).filter((f) => f.endsWith('.json')); } catch { continue; }
+        for (const f of names) {
+          const j = readJson(path.join(agentsDir, id, sub, f));
+          if (j?.id && !out.has(j.id)) out.set(j.id, { from: nameOfId(j.from), to: nameOfId(j.to), act: j.act, subject: String(j.subject ?? '').slice(0, 120), at: j.created_at });
+        }
+      }
+    }
+    return [...out.values()].sort((a, b) => String(a.at).localeCompare(String(b.at)));
+  }
+  /**
+   * What the agents have used, counted from the sessions they write: the input that was not already cached, plus every token of output
+   * counted five times (output costs more). A reply is written once for each block in it, so this runs over rather than under, which is
+   * the safe side for a limit.
+   */
+  const usageNow = () => {
+    let weighted = 0;
+    const root = path.join(os.homedir(), '.claude', 'projects');
+    for (const cwd of [HIVE, TEAM_WORK]) {
+      let dir;
+      try { dir = path.join(root, fs.realpathSync(cwd).replace(/[^A-Za-z0-9]/g, '-')); } catch { continue; }
+      let names = [];
+      try { names = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')); } catch { continue; }
+      for (const f of names) {
+        for (const line of fs.readFileSync(path.join(dir, f), 'utf8').split('\n')) {
+          if (!line.includes('"usage"')) continue;
+          try {
+            const u = JSON.parse(line).message?.usage;
+            if (u) weighted += (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + 5 * (u.output_tokens ?? 0);
+          } catch { /* not a reply */ }
+        }
+      }
+    }
+    return weighted;
+  };
+  /** What the app says the agents have used so far: the sum of the cost it keeps for each agent in fleet.json. */
+  const fleet = () => {
+    const f = readJson(path.join(HIVE_ROOT, 'fleet.json'));
+    const rows = Array.isArray(f?.agents) ? f.agents : Object.values(f?.agents ?? f ?? {}).filter((x) => x && typeof x === 'object');
+    const costOf = (r) => Number(r.costUsd ?? r.cost_usd ?? r.cost ?? 0) || 0;
+    const tokOf = (r) => Number(r.tokens ?? r.totalTokens ?? 0) || 0;
+    return { cost: rows.reduce((s, r) => s + costOf(r), 0), tokens: rows.reduce((s, r) => s + tokOf(r), 0), rows };
+  };
+
+  // ── the pictures, taken as the test runs ──
+  const framesDir = path.join(TMP, 'team-frames');
+  fs.mkdirSync(framesDir, { recursive: true });
+  const marks = {};
+  const stamp = (k) => { marks[k] = Date.now(); console.log(`    · ${k} at ${((Date.now() - t0) / 1000).toFixed(0)} s`); };
+  const t0 = Date.now();
+  const rec = (() => {
+    const frames = [];
+    let running = false, loop = null;
+    const st = { mode: 'app', caption: null, view: null, huddle: null, sparse: true, burstUntil: 0 };
+    const SPARSE = REAL ? 3500 : 1200;
+    const quiet = () => st.sparse && Date.now() >= st.burstUntil;
+    async function shot() {
+      if (st.mode === 'huddle' && st.huddle) {
+        const sz = await st.huddle.ev('[innerWidth, innerHeight]');
+        const r = await st.huddle.send('Page.captureScreenshot', { format: 'jpeg', quality: 90, clip: { x: 0, y: 0, width: sz[0], height: sz[1], scale: 2 } }, 8000);
+        return { data: r.data, w: sz[0] * 2, h: sz[1] * 2 };
+      }
+      const r = await app.main.send('Page.captureScreenshot', { format: 'jpeg', quality: 84, clip: { x: 0, y: 0, width: VW, height: VH, scale: 2 } }, 8000);
+      return { data: r.data, w: VW * 2, h: VH * 2 };
+    }
+    return {
+      st, frames,
+      start() {
+        running = true;
+        loop = (async () => {
+          while (running) {
+            if (st.mode === 'pause') { await sleep(60); continue; }
+            const began = Date.now();
+            try {
+              const s = await shot();
+              const file = path.join(framesDir, `t${String(frames.length + 1).padStart(5, '0')}.jpg`);
+              fs.writeFileSync(file, Buffer.from(s.data, 'base64'));
+              const t = Math.round((began + Date.now()) / 2);
+              const prev = frames.at(-1);
+              if (prev) prev.hold = prev.sparse ? 300 : Math.max(60, Math.min(t - prev.t, 2500));
+              frames.push({ file, t, mode: st.mode, w: s.w, h: s.h, caption: st.caption, view: st.view, sparse: quiet() });
+            } catch { /* the window was between states */ }
+            await sleep(quiet() ? SPARSE : 40);
+          }
+        })();
+      },
+      async stop() { running = false; await loop; if (frames.at(-1)) frames.at(-1).hold = 1800; },
+      burst(ms) { st.burstUntil = Date.now() + ms; },
+      set(p) { Object.assign(st, p); }
+    };
+  })();
+
+  /** Make one worker through the app's own "add agent" form, on the engine and model it is meant to have. */
+  async function addWorker(m) {
+    const p = app.main;
+    await p.click('button', 'add agent');
+    await waitFor(() => p.ev(`!!document.querySelector('input[placeholder="Ada"]')`), 10_000, 'the add-agent form');
+    await p.type('input[placeholder="Ada"]', m.name);
+    if (REAL) {
+      await p.click('nav button', 'engine');
+      await sleep(250);
+      await p.type('input[placeholder="claude"]', commandFor(m));
+    }
+    await sleep(150);
+    // the form's own button says exactly "spawn"; a card's "respawn" and the like must not be pressed in its place
+    const found = await p.ev(`(() => { const b = [...document.querySelectorAll('button')].find((x) => (x.textContent || '').trim().toLowerCase() === 'spawn' && x.getBoundingClientRect().width > 0); if (!b) return false; b.setAttribute('data-spawn-target', '1'); return true; })()`);
+    if (!found) throw new Error(`the form for ${m.name} has no spawn button`);
+    await p.click('[data-spawn-target="1"]');
+    // a real agent takes its time to start, and the form stays up until it has: give it that time, and if it is still there, keep what it says
+    try {
+      await waitFor(() => p.ev(`!document.querySelector('input[placeholder="Ada"]') && !document.querySelector('input[placeholder="claude"]')`), REAL ? 120_000 : 15_000, 'the form to close');
+    } catch (e) {
+      evidence.ptys = await ptyReport().catch(() => null);
+      evidence.formStuck = { worker: m.name, words: String(await p.ev('document.body.innerText').catch(() => '')).replace(/\s+/g, ' ').slice(0, 900), shot: await p.shot(`team-form-${m.name}`).catch(() => null) };
+      throw e;
+    }
+  }
+
+  /** What an agent's terminal shows right now: the terminal is asked to repaint, and what it sends is read, without the colour codes. */
+  const screenOf = async (id) => {
+    const raw = await app.main.ev(`(async () => { let buf = ''; const off = window.cth.onPtyData(${JSON.stringify(id)}, (d) => { buf += d; }); await window.cth.redrawPty(${JSON.stringify(id)}); await new Promise((r) => setTimeout(r, 1500)); off(); return buf; })()`).catch(() => '');
+    const plain = String(raw).replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, '').replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, '').replace(/\r/g, '');
+    return plain.split('\n').map((l) => l.trimEnd()).filter(Boolean).slice(-22);
+  };
+  const ptyReport = async () => { const out = []; for (const x of (await app.ptys())) out.push({ id: x.id, pid: x.pid, hasOutput: x.hasOutput, cwd: x.cwd, command: String(x.command).replace(os.homedir(), '~').slice(0, 200), screen: await screenOf(x.id) }); return out; };
+  const agentsNow = async () => Object.fromEntries(((await app.debug())?.state?.agents ?? []).map((a) => [a.name, a.state]));
+  const files = ['todo.js', 'index.html', 'style.css', 'todo.test.js'];
+  const brief = `Team test. Keep everything small and quick. Marshall (backend and logic), Lily (design) and Tracy (testing) are already on the floor: their ids are in registry.json, and they all work in ${TEAM_WORK}. Do not write any code yourself. Send each of them one request through your outbox with its own job:\n`
+    + `1. Marshall: todo.js, a dependency-free CommonJS module that exports addTodo(text), toggleTodo(id), removeTodo(id) and listTodos() on an in-memory list of { id, text, done }. Under 40 lines.\n`
+    + `2. Lily: index.html and style.css, a clean friendly one-page design for a to-do list (a heading, an input, a few sample items, one of them ticked). Plain HTML and CSS, no JavaScript, under 80 lines in all.\n`
+    + `3. Tracy: todo.test.js, written with node:test against that API (Marshall's file may not be there yet), then run it with node --test as soon as todo.js exists and report pass or fail.\n`
+    + `Ask each to reply with a short done message. When all three have replied, read their files and check the test run yourself, ask one of them for a fix if something is wrong, then finish with a two-line verdict here.`;
+
+  let aborted = null;
+  const evidence = { team: TEAM.map(named), real: REAL };
+  try {
+    await waitFor(async () => (await app.ptys()).length >= 1, 60_000, 'the orchestrator');
+    if (REAL) {                                                         // a real orchestrator that exits at once would cost nothing but time; find out before any worker is made
+      await sleep(12_000);
+      evidence.godAlive = (await app.ptys()).some((x) => x.id === 'pty-god');
+      if (!evidence.godAlive) throw new Error('the orchestrator exited within seconds of starting');
+    }
+    for (const m of TEAM.slice(1)) await addWorker(m);
+    await waitFor(async () => (await app.ptys()).length >= 4, 40_000, 'four processes');
+    await waitFor(async () => (await app.debug())?.state?.agents?.length >= 4, 90_000, 'four agents in the hub');
+    check('team', 'the orchestrator and three workers are running, each as a real process in its own terminal', (await app.ptys()).length === 4, `${(await app.ptys()).length} processes`);
+    // the workers must be in the project folder (and the orchestrator in the hive): the work lands there, and nothing else on this machine is in reach of a plan
+    const registry = readJson(path.join(HIVE_ROOT, 'registry.json'));
+    const cwdOf = (name) => Object.values(registry?.agents ?? {}).find((a) => a.name === name)?.cwd ?? null;
+    evidence.cwds = Object.fromEntries(TEAM.map((m) => [m.name, cwdOf(m.name)]));
+    const real = (x) => { try { return fs.realpathSync(x); } catch { return x; } };
+    const where = WORKERS.map((w) => [w, cwdOf(w)]);
+    check('team', 'each worker is in the project folder', where.every(([, c]) => c && real(c) === real(TEAM_WORK)), where.map(([w, c]) => `${w}: ${c ? path.basename(c) : 'unknown'}`).join(', '));
+    if (REAL && !where.every(([, c]) => c && real(c) === real(TEAM_WORK))) throw new Error('a worker is not in the project folder: stopping before any work is given out');
+
+    // 1. the app, with the whole team on the floor; the orchestrator gets its bearings
+    await app.main.ev(POINTER);
+    rec.set({ mode: 'app', view: null, caption: 'One orchestrator and three workers, each on its own model' });
+    rec.start();
+    stamp('start');
+    rec.burst(3200);
+    await sleep(3400);                                                  // the whole desktop first, then in on the floor
+    rec.set({ view: 'floor', caption: 'Ted, the orchestrator, gets his bearings' });
+    const sawWorking = { v: false };
+    const orient = async () => {
+      const until = Date.now() + (REAL ? 240_000 : 6000);
+      let idleSince = null;
+      while (Date.now() < until) {
+        const s = (await agentsNow()).Ted;
+        if (s === 'working') { sawWorking.v = true; idleSince = null; } else if (s === 'idle' && (sawWorking.v || !REAL)) idleSince ??= Date.now(); else idleSince = null;
+        if (idleSince && Date.now() - idleSince >= (REAL ? 8000 : 1000)) return true;
+        await sleep(1000);
+      }
+      return false;
+    };
+    evidence.oriented = await orient();
+    stamp('oriented');
+    rec.set({ view: null, caption: 'Everyone is ready. The Huddle keeps them all in one small window' });
+    rec.burst(2500);
+    await sleep(2600);
+
+    // 2. into the Huddle: it lands, and the brief is typed to the orchestrator from it
+    await demoClick(app.main, 'button', 'Huddle', { before: () => rec.set({ mode: 'pause' }) });         // the pointer is filmed gliding there; the pictures wait while the app steps aside
+    const h = await app.huddlePage();
+    await waitFor(() => h.ev(`document.querySelectorAll('[data-agent]').length >= 4`), 20_000, 'the four cards');
+    await h.ev(POINTER);
+    await h.ev(TIDY);
+    await sleep(900);
+    rec.set({ mode: 'huddle', huddle: h, caption: 'The Huddle: every agent, and what it is doing' });
+    rec.burst(3200);
+    stamp('huddleUp');
+    await sleep(3400);
+    rec.set({ caption: 'The brief goes to the orchestrator, from the Huddle' });
+    rec.burst(60_000);
+    await demoClick(h, '[data-act="expand"]', null);
+    await waitLevel(h, 'expanded');
+    await sleep(500);
+    await demoClickCard(h, 'Ted');
+    await waitLevel(h, 'agent');
+    await sleep(500);
+    await demoClick(h, '.hd-composer textarea', null);
+    stamp('typing');
+    await typeInto(h, brief);
+    await sleep(900);
+    await demoClick(h, '.hd-composer .hd-btn-primary', 'send');
+    stamp('briefSent');
+    await sleep(1400);
+    await demoClick(h, '[data-act="back"]', null);
+    await waitLevel(h, 'expanded');
+    await sleep(300);
+    await demoClick(h, '[data-act="collapse"]', null);
+    await waitLevel(h, 'compact');
+    rec.set({ caption: 'Ted reads the brief and plans the work' });
+    rec.burst(2500);
+
+    // 3. the work: watch it through the Huddle until it is done, the time is up or the spend is
+    const seen = { working: {}, done: {} };
+    const deadline = Date.now() + MINUTES * 60_000;
+    let allIdleSince = null, lastCostCheck = 0, reviewing = false;
+    while (Date.now() < deadline) {
+      await sleep(2500);
+      const st = await agentsNow();
+      const working = WORKERS.filter((w) => st[w] === 'working');
+      for (const w of working) seen.working[w] ??= Date.now();
+      for (const w of WORKERS) if (seen.working[w] && st[w] === 'idle' && !seen.done[w]) { seen.done[w] = Date.now(); stamp(`${w}Done`); rec.set({ caption: `${w} is done` }); rec.burst(3500); }
+      if (working.length >= 1 && !marks.workersStart) { stamp('workersStart'); rec.set({ caption: 'Ted hands the work out: the workers start' }); rec.burst(3500); }
+      if (working.length === 3 && !marks.allWorking) { stamp('allWorking'); rec.set({ caption: 'Three workers on three models, all at work at once' }); rec.burst(4500); }
+      const doneAll = WORKERS.every((w) => seen.done[w]);
+      if (doneAll && st.Ted === 'working' && !reviewing) { reviewing = true; stamp('review'); rec.set({ caption: 'Ted reviews what they made' }); rec.burst(3500); }
+      const have = files.filter((f) => fs.existsSync(path.join(TEAM_WORK, f)));
+      const allIdle = Object.values(st).length >= 4 && Object.values(st).every((s) => s === 'idle');
+      if (allIdle && have.length === files.length && doneAll) { allIdleSince ??= Date.now(); if (Date.now() - allIdleSince >= 25_000) break; } else allIdleSince = null;
+      if (Date.now() - lastCostCheck > 20_000) {
+        lastCostCheck = Date.now();
+        const f = fleet();
+        const used = REAL ? usageNow() : 0;
+        evidence.usageWeighted = used;
+        if (REAL && f.cost > BUDGET) { aborted = `the spend the app counts ($${f.cost.toFixed(2)}) passed the limit ($${BUDGET})`; break; }
+        if (REAL && used > TOKEN_GUARD) { aborted = `the agents used ${Math.round(used / 1000)}k tokens, past the limit of ${Math.round(TOKEN_GUARD / 1000)}k`; break; }
+      }
+    }
+    stamp('workEnded');
+    evidence.finished = !aborted && files.every((f) => fs.existsSync(path.join(TEAM_WORK, f)));
+    if (aborted) { evidence.aborted = aborted; check('team', 'the run stayed within its spend limit', false, aborted); }
+
+    // 4. the orchestrator's verdict, read in the Huddle; then the app again
+    rec.set({ caption: "Ted's verdict, in his own conversation" });
+    rec.burst(60_000);
+    await demoClick(h, '[data-act="expand"]', null);
+    await waitLevel(h, 'expanded');
+    await sleep(400);
+    await demoClickCard(h, 'Ted');
+    await waitLevel(h, 'agent');
+    await sleep(1800);
+    const said = (role) => `[...document.querySelectorAll('.hd-msg-${role} .hd-msg-text')].map((e) => e.innerText.replace(/\\s+/g, ' ').trim())`;
+    evidence.tedSaid = (await h.ev(said('assistant'))).slice(-4);
+    evidence.userSaid = (await h.ev(said('user'))).slice(0, 2).map((t) => t.slice(0, 160));
+    await sleep(3600);
+    stamp('verdictShown');
+    const back = await h.ev(`(() => { const b = document.querySelector('[data-act="open-app"]'); if (!b) return null; const r = b.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+    if (back) { await h.ev(`window.__demoMove(${back.x - 3}, ${back.y - 2})`); await sleep(900); }
+    rec.set({ mode: 'pause' });
+    await h.clickThatCloses('[data-act="open-app"]', '');
+    await waitFor(async () => (await app.debug())?.window?.mainMinimized === false, 10_000, 'the app to come back').catch(() => {});
+    await sleep(1400);
+    await app.main.ev(POINTER).catch(() => {});
+    rec.set({ mode: 'app', view: 'floor', caption: 'The floor: the whole team is back at its desks' });
+    rec.burst(4200);
+    await sleep(4400);
+    stamp('end');
+  } catch (e) {
+    evidence.error = e instanceof Error ? e.message : String(e);
+    evidence.appLog = app.log().split('\n').filter((l) => l.trim()).slice(-80).map((l) => l.slice(0, 300));         // the app's own words, for the reason
+    check('team', 'the test ran to the end', false, evidence.error);
+  } finally {
+    await rec.stop();
+    evidence.screensAtEnd = (await ptyReport().catch(() => null))?.map((x) => ({ id: x.id, screen: x.screen.slice(-8) }));
+    evidence.fleet = fleet();                                           // read before the app goes: it is the last count it made
+    await app.close();                                                  // and every agent with it, so nothing keeps spending
+  }
+
+  // ── what happened, from the files and the hive ──
+  evidence.messages = collectMessages().slice(0, 60);
+  evidence.events = hiveEvents().length;
+  evidence.produced = Object.fromEntries(files.map((f) => [f, fs.existsSync(path.join(TEAM_WORK, f)) ? fs.statSync(path.join(TEAM_WORK, f)).size : null]));
+  evidence.seconds = Math.round((marks.end - marks.start) / 1000);
+  evidence.marks = Object.fromEntries(Object.entries(marks).map(([k, v]) => [k, Math.round((v - marks.start) / 1000)]));
+  fs.mkdirSync(path.join(TEAM_OUT, 'produced'), { recursive: true });
+  for (const f of files) if (fs.existsSync(path.join(TEAM_WORK, f))) fs.copyFileSync(path.join(TEAM_WORK, f), path.join(TEAM_OUT, 'produced', f));
+  if (REAL && fs.existsSync(path.join(TEAM_WORK, 'todo.test.js'))) {
+    try { evidence.testRun = execFileSync(process.execPath, ['--test'], { cwd: TEAM_WORK, encoding: 'utf8', timeout: 60_000 }).split('\n').filter((l) => /^# (tests|pass|fail)/.test(l)).join(' | '); } catch (e) { evidence.testRun = `failed: ${String(e.stdout ?? e.message).split('\n').filter((l) => /^# (tests|pass|fail)|not ok/.test(l)).slice(0, 4).join(' | ')}`; }
+  }
+  // which models really ran: the sessions the agents wrote, by the model named in each reply
+  if (REAL) {
+    const used = {};
+    const root = path.join(os.homedir(), '.claude', 'projects');
+    const dirOf = (cwd) => path.join(root, cwd.replace(/[^A-Za-z0-9]/g, '-'));
+    for (const cwd of [HIVE, TEAM_WORK]) {
+      let names = [];
+      try { names = fs.readdirSync(dirOf(fs.realpathSync(cwd))).filter((f) => f.endsWith('.jsonl')); } catch { /* none */ }
+      for (const f of names) {
+        const per = {};
+        for (const line of fs.readFileSync(path.join(dirOf(fs.realpathSync(cwd)), f), 'utf8').split('\n')) {
+          if (!line.includes('"usage"')) continue;
+          try {
+            const j = JSON.parse(line);
+            const model = j.message?.model; const u = j.message?.usage;
+            if (!model || !u || model === '<synthetic>') continue;
+            const p = (per[model] ??= { replies: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0 });
+            p.replies += 1; p.input += u.input_tokens ?? 0; p.cacheRead += u.cache_read_input_tokens ?? 0; p.cacheWrite += u.cache_creation_input_tokens ?? 0; p.output += u.output_tokens ?? 0;
+          } catch { /* a line that is not a reply */ }
+        }
+        for (const [model, p] of Object.entries(per)) { const t = (used[model] ??= { sessions: 0, replies: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0 }); t.sessions += 1; for (const k of ['replies', 'input', 'cacheRead', 'cacheWrite', 'output']) t[k] += p[k]; }
+      }
+    }
+    evidence.modelsUsed = used;
+    check('team', 'four different models answered', TEAM.every((m) => used[m.id]), Object.keys(used).join(', '));
+  }
+  check('team', 'the orchestrator sent work to each of the three workers through the hive', evidence.messages.length === 0 ? !REAL : WORKERS.every((w) => evidence.messages.some((m) => String(m.to ?? '').toLowerCase().includes(w.toLowerCase()))), `${evidence.messages.length} messages`);
+  if (REAL) check('team', 'the work landed: the four files exist', files.every((f) => evidence.produced[f]), JSON.stringify(evidence.produced));
+  fs.writeFileSync(path.join(TEAM_OUT, 'team-report.json'), JSON.stringify(evidence, null, 2));
+  info.team = evidence;
+
+  // ── the video ──
+  const cards = {
+    intro: { title: REAL ? 'A real team test' : 'A practice run: test programs, no models', lines: ['One orchestrator, three workers, four different models', ...TEAM.map((m) => `${m.name}  ·  ${m.role}  ·  ${named(m).model}`)] },
+    outro: {
+      title: aborted ? 'Stopped early' : (evidence.finished ? 'Done' : 'Time was up'),
+      lines: [
+        `${mmss(marks.end - marks.start)} of real time, cut short where nothing changed`,
+        REAL ? `Made: ${files.filter((f) => evidence.produced[f]).join(', ') || 'nothing'}` : 'Practice run: nothing is made by a test program',
+        ...(evidence.testRun ? [`Tests: ${testWords(evidence.testRun)}`] : []),
+        ...(REAL && evidence.messages.length ? [`${evidence.messages.filter((x) => x.act === 'request').length} requests and ${evidence.messages.filter((x) => x.act === 'done').length} replies passed through the hive`] : []),
+        ...(REAL && evidence.modelsUsed ? [`Models that answered: ${Object.keys(evidence.modelsUsed).map((id) => TEAM.find((m) => m.id === id)?.model ?? id).join(', ')}`] : [])
+      ]
+    }
+  };
+  const frames = rec.frames;
+  fs.writeFileSync(path.join(framesDir, 'team-frames.json'), JSON.stringify({ frames, team: TEAM.map(named), cards, startMs: marks.start }, null, 2));
+  const done = composeTeamVideo({ frames, team: TEAM.map(named), cards, startMs: marks.start, dir: path.join(TMP, 'team-video'), outDir: TEAM_OUT });
+  check('team', 'the video was made', fs.existsSync(done.mp4) && fs.statSync(done.mp4).size > 20_000, `${done.seconds} s, ${frames.length} pictures, ${Math.round(fs.statSync(done.mp4).size / 1024)} KB`);
+  info.teamVideo = { ...done, views: done.views.length };
+  if (KEEP_FRAMES) { const keep = path.join(TEAM_OUT, 'frames'); fs.mkdirSync(keep, { recursive: true }); for (const f of frames) fs.copyFileSync(f.file, path.join(keep, path.basename(f.file))); fs.copyFileSync(path.join(framesDir, 'team-frames.json'), path.join(keep, 'team-frames.json')); }
+  if (REAL && !KEEP) fs.rmSync(BASE, { recursive: true, force: true });             // the folders the agents worked in
+};
+
 (async () => {
-  // the media scenario writes the README's and the website's pictures: it runs only when it is asked for
-  const names = Object.keys(scenarios).filter((n) => (ONLY ? ONLY.has(n) : n !== 'media' && n !== 'desktop'));
+  // the media scenario writes the README's and the website's pictures, and the team scenario spends a model's time (or films a practice run): they run only when asked for
+  const names = Object.keys(scenarios).filter((n) => (ONLY ? ONLY.has(n) : n !== 'media' && n !== 'desktop' && n !== 'team'));
   for (const n of names) {
     console.log(`\n== ${n}`);
     resetProfile();

@@ -90,9 +90,22 @@ test('the Huddle bridge exposes only the named surface: it cannot read files, ch
   assert.deepEqual(keys, [
     'clearNotifications', 'command', 'conversation', 'debug', 'debugMove', 'exit', 'keyboard', 'markAllRead', 'markRead', 'notifications', 'onNotifications',
     'onOpenAgent', 'onState', 'onTerminalData', 'onTerminalExit', 'onTerminalGeometry', 'openSystemNotificationSettings', 'pasteImage', 'pathForFile', 'pickFiles',
-    'platform', 'previewFile', 'previewNotificationSound', 'reportLanguage', 'resolve', 'setLevel', 'setNotificationPrefs', 'state', 'terminalAttach', 'terminalDetach', 'testNotification'
+    'platform', 'previewFile', 'previewNotificationSound', 'reportLanguage', 'resolve', 'setLevel', 'setLocation', 'setNotificationPrefs', 'state', 'terminalAttach', 'terminalDetach', 'testNotification'
   ].sort());
   assert.doesNotMatch(body, /readFile|writeFile|integrations|getConfig|updateConfig|spawnPty|writePty|killPty|openExternal/);
+});
+
+test('the location pick is the Huddle window\'s own validated channel, and the app\'s locations reach the hub only through the roster report, checked', () => {
+  assert.match(setup, /ipcMain\.handle\('huddle:setLocation'[\s\S]{0,160}fromHuddlePage\(evt\)/, 'only the Huddle window may pick a location');
+  assert.match(setup, /typeof id !== 'string'[\s\S]{0,120}bad-location/, 'a pick is a string or nothing');
+  assert.match(setup, /hub\.pickLocation\(id\)/, 'and the hub checks it is one of the locations the app reported');
+  assert.match(setup, /ipcMain\.on\('huddle:publishRoster'[\s\S]{0,260}hub\.setLocationView\(id, validateLocationView\(rawLocations\)\)/, 'what the app says about its locations is validated before the hub trusts it');
+  assert.match(preloadHuddle, /setLocation:[^\n]*'huddle:setLocation'/);
+  assert.match(preloadMain, /huddlePublishRoster:[^\n]*'huddle:publishRoster', roster, locations/);
+  // the compact window is sized for what is showing, and makes room for the row
+  assert.match(setup, /agentCount: \(\) => hub\.visibleCount\(\)/);
+  assert.match(setup, /hasLocations: \(\) => hub\.hasLocations\(\)/);
+  assert.match(read('src/main/huddleWindow.ts'), /levelSize\(this\.mode\.level, this\.deps\.agentCount\(\), d\.workArea, this\.deps\.hasLocations\?\.\(\) \?\? false\)/);
 });
 
 test('the sounds are wired to real events only: a preview is its own validated channel, a start rings the soft cue, the volume is read when a sound plays', () => {

@@ -32,6 +32,8 @@ export interface HuddleWindowDeps {
   savePrefs(prefs: HuddlePrefs): void;
   /** How many agents are on the list, to size the compact window. */
   agentCount(): number;
+  /** Whether the list has its row of location buttons, which the compact window makes room for. */
+  hasLocations?(): boolean;
   /** The mode changed: tell the windows. */
   onMode(mode: HuddleModeState): void;
   /** The window is going away: stop mirroring terminals into it. */
@@ -201,7 +203,7 @@ export class HuddleWindow {
     const displays = displaysNow();
     const where: Rect = this.window()?.getBounds() ?? { x: 0, y: 0, width: 1, height: 1 };
     const d = chooseDisplay(displays, where);
-    return levelSize(this.mode.level, this.deps.agentCount(), d.workArea);
+    return levelSize(this.mode.level, this.deps.agentCount(), d.workArea, this.deps.hasLocations?.() ?? false);
   }
 
   private targetRect(): Rectangle {
@@ -210,7 +212,7 @@ export class HuddleWindow {
     // size for the display the saved position falls on
     const probe: Rect = { x: this.prefs.x ?? 0, y: this.prefs.y ?? 0, width: 1, height: 1 };
     const d = typeof this.prefs.x === 'number' ? chooseDisplay(displays, probe) : (displays.find((x) => x.id === primary) ?? displays[0]);
-    const size = levelSize(this.mode.level, this.deps.agentCount(), d.workArea);
+    const size = levelSize(this.mode.level, this.deps.agentCount(), d.workArea, this.deps.hasLocations?.() ?? false);
     return placeFromSaved({ x: this.prefs.x, y: this.prefs.y, displayId: this.prefs.displayId, dock: this.mode.dock }, size, displays, primary);
   }
 

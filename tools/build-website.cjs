@@ -336,9 +336,9 @@ function checkRooms(catalogue, problems) {
 
 // ─── the releases page ───────────────────────────────────────────────────────────────────────────────────────────────
 // website/releases.html lists every published release, newest first, one card each. The project's own tags: a macOS release
-// is v<version> (v1.1.0), and the Windows installer of the same version is v<version>.0 (v1.1.0.0), because it is built and
-// published on its own. So the page must carry both tags of the version in package.json, and this fails the build the day
-// package.json moves on without a card for the new release.
+// is v<version> (v1.1.1). The Windows installer is built and published on its own, so it carries a fourth number (v1.1.0.0,
+// v1.1.0.1) and may be a release behind. So the page must carry the macOS tag of the version in package.json and some Windows
+// release no newer than it, and this fails the build the day package.json moves on without a card for the new macOS release.
 const RELEASES_PAGE = 'releases.html';
 const RELEASE_TAG = /^v\d+\.\d+\.\d+(?:\.\d+)?$/;
 
@@ -358,9 +358,11 @@ function releaseCards(html) {
 function checkReleasesPage(html, version, problems) {
   const cards = releaseCards(html);
   const tags = cards.map((c) => c.tag);
-  for (const want of [`v${version}`, `v${version}.0`]) {
-    if (!tags.includes(want)) problems.push(`${RELEASES_PAGE} does not list ${want}, the ${want.split('.').length === 4 ? 'Windows' : 'macOS'} release of the version in package.json (${version})`);
-  }
+  if (!tags.includes(`v${version}`)) problems.push(`${RELEASES_PAGE} does not list v${version}, the macOS release of the version in package.json (${version})`);
+  // the Windows installer may be a release behind, so the page needs a Windows release, not one of a particular number
+  const windows = cards.filter((c) => RELEASE_TAG.test(c.tag) && c.tag.slice(1).split('.').length === 4);
+  if (windows.length === 0) problems.push(`${RELEASES_PAGE} lists no Windows release`);
+  else if (compareVersions(windows[0].tag.slice(1), version) > 0) problems.push(`${RELEASES_PAGE}: ${windows[0].tag} is newer than the version in package.json (${version}): that release is not out`);
   if (new Set(tags).size !== tags.length) problems.push(`${RELEASES_PAGE} lists a release twice: ${tags.join(', ')}`);
   cards.forEach((c, i) => {
     const where = `${RELEASES_PAGE}, ${c.tag || `card ${i + 1}`}`;
@@ -529,7 +531,7 @@ function build({ check = false } = {}) {
   for (const f of fs.readdirSync(path.join(SITE, 'js')).filter((x) => x.endsWith('.js') && !/manifest|catalogue/.test(x))) {
     const src = fs.readFileSync(path.join(SITE, 'js', f), 'utf8');
     problems.push(...staleCountProblems(commentsOf(src), `js/${f} (comments)`));
-    if (!['integrations.js', 'ecosystem.js'].includes(f)) continue;
+    if (!['integrations.js', 'ecosystem.js', 'crew.js'].includes(f)) continue;     // the scripts whose words a visitor reads
     for (const lit of stringLiterals(src)) {
       problems.push(...staleCountProblems(lit, `js/${f}`));
       problems.push(...claimsProblems(lit, accountLabels, `js/${f}`));

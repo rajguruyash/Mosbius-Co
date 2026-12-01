@@ -7,6 +7,7 @@
  * is written as functions of plain rectangles and tested with made-up displays.
  */
 import type { ActivityLabel, AgentState } from './agentActivity';
+import { isLocationId, type LocationEntry, type LocationInfo } from './locationRoster';
 
 export type HuddleLevel = 'compact' | 'expanded' | 'agent';
 export type DockEdge = 'left' | 'right';
@@ -34,6 +35,8 @@ export interface RosterAgent {
   contextLimit?: number;
   /** Messages waiting to be delivered to it. */
   queued?: number;
+  /** The location it was added at (see locationRoster.ts). Absent for the boss, who is at every location. */
+  location?: string;
   archived?: boolean;
 }
 
@@ -70,6 +73,7 @@ export function validateRoster(raw: unknown): RosterAgent[] {
       ...(num(r.contextTokens) !== undefined ? { contextTokens: num(r.contextTokens) } : {}),
       ...(num(r.contextLimit) !== undefined ? { contextLimit: num(r.contextLimit) } : {}),
       ...(num(r.queued) !== undefined ? { queued: Math.max(0, Math.min(999, Math.floor(num(r.queued) as number))) } : {}),
+      ...(isLocationId(r.location) && r.isGod !== true ? { location: r.location } : {}),
       ...(r.archived === true ? { archived: true } : {})
     });
   }
@@ -98,6 +102,8 @@ export interface HuddleAgentView {
   character: string;
   accent: string;
   isGod: boolean;
+  /** The location it was added at; absent for the boss, who is at every location. */
+  location?: string;
   provider?: string;
   model?: string;
   description?: string;
@@ -147,6 +153,43 @@ export interface HuddleState {
   mode: HuddleModeState;
   /** The main window can carry out messages and restarts. */
   mainAvailable: boolean;
+  /** Which location the Huddle shows, and what is going on at each. Absent when the app has no locations to report. */
+  locations?: HuddleLocations;
+}
+
+/** The floor's locations, the one the Huddle is showing, and what is going on at each (see locationRoster.ts). */
+export interface HuddleLocations {
+  /** The location the main window is on. */
+  current: string;
+  /** The one the Huddle shows: the main window's, until a person picks another. */
+  viewed: string;
+  list: LocationEntry[];
+}
+
+/** What the main window reports about its locations: the ones the floor has, and the one it is on. */
+export interface LocationView { current: string; locations: LocationInfo[] }
+
+const shortText = (v: unknown, max: number): string | undefined => (typeof v === 'string' && v.length > 0 && v.length <= max ? v : undefined);
+
+/** Accept a location view from the main window: well-formed locations only, and the current one must be among them. */
+export function validateLocationView(raw: unknown): LocationView | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  if (!isLocationId(r.current) || !Array.isArray(r.locations)) return null;
+  const out: LocationInfo[] = [];
+  const seen = new Set<string>();
+  for (const e of r.locations.slice(0, 16)) {
+    if (!e || typeof e !== 'object') continue;
+    const l = e as Record<string, unknown>;
+    if (!isLocationId(l.id) || seen.has(l.id)) continue;
+    const boss = (l.boss && typeof l.boss === 'object' ? l.boss : {}) as Record<string, unknown>;
+    const name = shortText(boss.name, 40);
+    const character = shortText(boss.character, 40);
+    if (!name || !character) continue;
+    seen.add(l.id);
+    out.push({ id: l.id, label: shortText(l.label, 40) ?? l.id, boss: { name, character } });
+  }
+  return out.some((l) => l.id === r.current) ? { current: r.current, locations: out } : null;
 }
 
 // ─── commands ────────────────────────────────────────────────────────────────
@@ -226,21 +269,23 @@ export const SNAP_DISTANCE = 28;
 /** Measured in the real window (tools/huddle-validate.cjs checks them): a card is 76px and the list spaces cards 4px apart, so each
  *  costs 80; the list has 10px of padding and the window a 2px border, so with the header the fixed part is 48 (a 2px spare is
  *  included, so a fractional display scale never leaves a sliver to scroll). The single roomier card is 116px tall. */
-export const COMPACT = { width: 312, header: 40, card: 80, cardSingle: 118, footer: 10, empty: 132, maxVisible: 6 } as const;
+export const COMPACT = { width: 312, header: 40, card: 80, cardSingle: 118, footer: 10, empty: 132, maxVisible: 6, locations: 32 } as const;
+/* `locations` is the row of location buttons under the header, present whenever the app reports locations. */
 export const EXPANDED = { width: 432, height: 580 } as const;
 export const AGENT_VIEW = { width: 520, height: 660 } as const;
 
 /** The window size for a level. The compact list grows with its agents up to a limit and then scrolls; nothing is ever bigger than the screen. */
-export function levelSize(level: HuddleLevel, agentCount: number, workArea: Rect): { width: number; height: number } {
+export function levelSize(level: HuddleLevel, agentCount: number, workArea: Rect, withLocations = false): { width: number; height: number } {
   const maxH = Math.max(120, workArea.height - 2 * EDGE_MARGIN);
   const maxW = Math.max(240, workArea.width - 2 * EDGE_MARGIN);
   let width: number;
   let height: number;
   if (level === 'compact') {
     width = COMPACT.width;
-    if (agentCount <= 0) height = COMPACT.empty;
-    else if (agentCount === 1) height = COMPACT.header + COMPACT.cardSingle + COMPACT.footer;
-    else height = COMPACT.header + Math.min(agentCount, COMPACT.maxVisible) * COMPACT.card + COMPACT.footer;
+    const bar = withLocations ? COMPACT.locations : 0;
+    if (agentCount <= 0) height = COMPACT.empty + bar;
+    else if (agentCount === 1) height = COMPACT.header + COMPACT.cardSingle + COMPACT.footer + bar;
+    else height = COMPACT.header + Math.min(agentCount, COMPACT.maxVisible) * COMPACT.card + COMPACT.footer + bar;
   } else if (level === 'expanded') {
     width = EXPANDED.width; height = EXPANDED.height;
   } else {

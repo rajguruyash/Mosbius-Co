@@ -16,6 +16,8 @@ const mac = (v) => `${BASE}/v${v}/Mosbius-Co-${v}-mac-arm64.dmg`;
 const win = (v) => `${BASE}/v${v}/Mosbius-Co-${v}-win-x64-setup.exe`;
 const macPage = (v) => `${TAGS}/v${v}`;
 const winPage = (v) => `${TAGS}/v${v}.0`;
+// The Windows installer of 1.1.1 is published as v1.1.0.1 (its own number, a release behind).
+const WINDOWS_RELEASE_PAGE = `${TAGS}/v1.1.0.1`;
 
 /** A folder with a README and a page, each holding the links given, and the releases page when `history` is given. */
 function pages(readmeLinks, siteLinks, history = null) {
@@ -106,8 +108,8 @@ test("this repository's own README and website send each platform to its release
   for (const page of ['README.md', 'website/index.html']) {
     const onPage = links.filter((l) => l.page === page);
     assert.ok(onPage.some((l) => l.url === macPage(version)), `${page} sends macOS to the v${version} release page`);
-    assert.ok(onPage.some((l) => l.url === winPage(version)), `${page} sends Windows to the v${version}.0 release page`);
+    assert.ok(onPage.some((l) => l.url === WINDOWS_RELEASE_PAGE), `${page} sends Windows to the v1.1.0.1 release page`);
     assert.equal(onPage.some((l) => l.kind === 'download'), false, `${page} opens release pages, not files`);
   }
-  assert.deepEqual(history.map((l) => l.tag), ['v1.1.0', 'v1.1.0.0', 'v1.0.0', 'v1.0.0.0'], 'the releases page lists the four published releases, newest first');
+  assert.deepEqual(history.map((l) => l.tag), ['v1.1.1', 'v1.1.0.1', 'v1.1.0', 'v1.1.0.0', 'v1.0.0', 'v1.0.0.0'], 'the releases page lists the six published releases, newest first');
 });

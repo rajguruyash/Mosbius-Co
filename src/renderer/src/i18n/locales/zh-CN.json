@@ -1860,6 +1860,12 @@
     "openHuddle": "小队",
     "settingsTab": "设置",
     "titleCount": "智能体小队 · {{count}}",
+    "location": {
+      "title": "地点",
+      "crew": "{{count}} 位在这里",
+      "off": "无活动",
+      "needsYou": "{{count}} 项等你处理"
+    },
     "openApp": "返回完整应用",
     "openAppShort": "打开应用",
     "expand": "展开",
